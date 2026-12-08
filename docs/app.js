@@ -177,7 +177,52 @@ let selectedExcludeTags = [];
 let presetFilters = [];
 let activePresetFilterId = '';
 
-// Helpers de red resilientes (Timeout + Cascada de Proxies CORS)
+// Helpers de red resilientes (Timeout + Concurrencia + Cascada de Proxies CORS)
+const DURATION_CACHE_KEY = 'yt_fitness_duration_cache';
+const MAX_DURATION_CACHE_ENTRIES = 2000;
+let activeFeedLoadToken = 0;
+
+function loadDurationCache() {
+  try {
+    const raw = localStorage.getItem(DURATION_CACHE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch (e) {
+    return {};
+  }
+}
+
+function saveDurationCache(cache) {
+  try {
+    const entries = Object.entries(cache);
+    const trimmed = entries.length > MAX_DURATION_CACHE_ENTRIES
+      ? Object.fromEntries(entries.slice(entries.length - MAX_DURATION_CACHE_ENTRIES))
+      : cache;
+    localStorage.setItem(DURATION_CACHE_KEY, JSON.stringify(trimmed));
+  } catch (e) {
+    // Ignorar errores de cuota/modo privado
+  }
+}
+
+async function runWithConcurrency(items, limit, worker) {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  const results = new Array(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.max(1, Math.min(limit, items.length));
+
+  const runners = Array.from({ length: workerCount }, async () => {
+    while (true) {
+      const current = nextIndex++;
+      if (current >= items.length) break;
+      results[current] = await worker(items[current], current);
+    }
+  });
+
+  await Promise.all(runners);
+  return results;
+}
+
 async function fetchWithTimeout(url, options = {}, timeout = 8000) {
   const controller = new AbortController();
   const id = setTimeout(() => controller.abort(), timeout);
@@ -226,16 +271,16 @@ function isValidProxyPayload(targetUrl, bodyText) {
 async function fetchProxy(url, { timeout = 8000, bustCache = false } = {}) {
   const targetUrl = bustCache ? appendCacheBuster(url) : url;
   const proxies = [
-    { type: 'raw', build: (u) => `https://allorigins.hexlet.app/raw?url=${encodeURIComponent(u)}` },
-    { type: 'raw', build: (u) => `https://api.allorigins.win/raw?url=${encodeURIComponent(u)}` },
-    { type: 'json_get', build: (u) => `https://api.allorigins.win/get?url=${encodeURIComponent(u)}` }
+    { type: 'raw', timeoutMs: timeout, build: (u) => `https://allorigins.hexlet.app/raw?url=${encodeURIComponent(u)}` },
+    { type: 'raw', timeoutMs: Math.min(timeout, 4500), build: (u) => `https://api.allorigins.win/raw?url=${encodeURIComponent(u)}` },
+    { type: 'json_get', timeoutMs: Math.min(timeout, 4500), build: (u) => `https://api.allorigins.win/get?url=${encodeURIComponent(u)}` }
   ];
 
   let lastStatusResponse = null;
 
   for (const proxy of proxies) {
     try {
-      const res = await fetchWithTimeout(proxy.build(targetUrl), { cache: 'no-store' }, timeout);
+      const res = await fetchWithTimeout(proxy.build(targetUrl), { cache: 'no-store' }, proxy.timeoutMs);
       if (proxy.type === 'json_get') {
         if (!res.ok) continue;
         const data = await res.json();
@@ -306,8 +351,8 @@ function parseRssXml(xmlText) {
       const idMatch = atomId.match(/yt:video:([a-zA-Z0-9_-]{11})/);
       if (idMatch) videoId = idMatch[1];
     }
-    if (!videoId) {
-      const linkHref = entry.getElementsByTagName('link')[0]?.getAttribute('href') || '';
+    const linkHref = entry.getElementsByTagName('link')[0]?.getAttribute('href') || '';
+    if (!videoId && linkHref) {
       videoId = extractVideoId(linkHref) || '';
     }
 
@@ -325,7 +370,7 @@ function parseRssXml(xmlText) {
       mediaGroup.getElementsByTagName('media:thumbnail')[0];
     const thumbnail = thumbEl?.getAttribute('url') || (videoId ? `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg` : '');
 
-    return { videoId, title, date, author, description, thumbnail };
+    return { videoId, title, date, author, description, thumbnail, link: linkHref };
   }).filter(item => Boolean(item.videoId));
 
   return { title: feedTitle, entries };
@@ -376,7 +421,8 @@ async function fetchFeedEntries(rssUrl, { timeout = 8000, bustCache = false } = 
             date: normalizeRssJsonDate(item.pubDate),
             author: (item.author || '').trim(),
             description: (item.description || '').replace(/<[^>]+>/g, ' ').trim(),
-            thumbnail: item.thumbnail || (videoId ? `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg` : '')
+            thumbnail: item.thumbnail || (videoId ? `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg` : ''),
+            link: item.link || ''
           };
         }).filter(item => Boolean(item.videoId));
 
@@ -1280,13 +1326,24 @@ let durationFetchFailed = false;
 
 async function getVideoDuration(videoId) {
   try {
-    let response;
-    // 1. Intentamos fetch directo (rápido y funciona con extensiones CORS o localhost)
-    try {
-      response = await fetchWithTimeout(`https://www.youtube.com/watch?v=${videoId}`, {}, 2000);
-    } catch (e) {
-      // 2. Si falla (CORS o timeout), intentamos vía cascada de proxies
-      response = await fetchProxy(`https://www.youtube.com/watch?v=${videoId}`, { timeout: 3500 });
+    let response = null;
+    const canTryDirect =
+      typeof window === 'undefined' ||
+      window.location?.protocol !== 'https:' ||
+      ['localhost', '127.0.0.1'].includes(window.location?.hostname || '');
+
+    // 1. Intentar directo solo fuera de HTTPS público (ej. localhost o extensiones CORS)
+    if (canTryDirect) {
+      try {
+        response = await fetchWithTimeout(`https://www.youtube.com/watch?v=${videoId}`, {}, 1500);
+      } catch (e) {
+        response = null;
+      }
+    }
+
+    // 2. Consultar vía cascada de proxies CORS
+    if (!response || !response.ok) {
+      response = await fetchProxy(`https://www.youtube.com/watch?v=${videoId}`, { timeout: 8000 });
     }
 
     if (!response.ok) {
@@ -1305,6 +1362,17 @@ async function getVideoDuration(videoId) {
   return null;
 }
 
+async function resolveVideoDuration(videoId, durationCache) {
+  if (durationCache && typeof durationCache[videoId] === 'number' && durationCache[videoId] > 0) {
+    return durationCache[videoId];
+  }
+  const seconds = await getVideoDuration(videoId);
+  if (typeof seconds === 'number' && seconds >= 0 && durationCache) {
+    durationCache[videoId] = seconds;
+  }
+  return seconds;
+}
+
 function formatDuration(seconds) {
   if (!seconds) return '';
   const hrs = Math.floor(seconds / 3600);
@@ -1316,129 +1384,358 @@ function formatDuration(seconds) {
   return `${mins}:${secs.toString().padStart(2, '0')}`;
 }
 
-async function loadVideos(forceRefresh = false) {
-  durationFetchFailed = false; // Reset flag on reload
-  const videoListEl = document.getElementById('videoList');
-  videoListEl.innerHTML = '<div class="loading-placeholder">Cargando videos de YouTube...</div>';
+function renderFeedWarnings(failedChannels, partialChannels) {
+  const warningEl = document.getElementById('feedErrorWarning');
+  if (!warningEl) return;
 
-  storage.get(['channels', 'minDuration', 'sliceCount', 'offsetCount', 'discarded', 'library'], async (data) => {
-    const rawLibrary = data.library || [];
-    // Limpieza de duplicados por ID y normalización de campos en memoria
-    const uniqueIds = new Set();
-    const cleanLibrary = [];
-    rawLibrary.forEach(item => {
-      if (item && item.id && !uniqueIds.has(item.id)) {
-        uniqueIds.add(item.id);
-        // Normalización de categoría
-        if (!item.category) {
-          item.category = (Array.isArray(item.types) && item.types.length > 0) ? item.types[0] : (item.type || 'unknown');
-        }
-        // Normalización de canal
-        if (!item.channelName) {
-          item.channelName = 'Manual';
-        } else {
-          item.channelName = item.channelName.trim();
-        }
-        // Normalización de etiquetas: customTag -> customTags []
-        if (item.customTags === undefined) {
-          if (item.customTag && typeof item.customTag === 'string') {
-            item.customTags = [item.customTag];
-          } else {
-            item.customTags = [];
-          }
-        } else if (!Array.isArray(item.customTags)) {
-          item.customTags = [];
-        }
-        cleanLibrary.push(item);
+  if (failedChannels.length === 0 && partialChannels.length === 0) {
+    warningEl.style.display = 'none';
+    warningEl.innerHTML = '';
+    return;
+  }
+
+  const parts = [];
+  if (failedChannels.length > 0) {
+    parts.push(`<strong>Canales no disponibles (${failedChannels.length}):</strong> ${failedChannels.join(', ')}.`);
+  }
+  if (partialChannels.length > 0) {
+    parts.push(`<strong>Historial extendido (>15) limitado temporalmente en (${partialChannels.length}):</strong> ${partialChannels.join(', ')}.`);
+  }
+
+  warningEl.innerHTML = `
+    <div style="display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;">
+      <div>⚠️ ${parts.join(' ')}</div>
+      <button type="button" id="retryFeedBtn" class="feed-retry-btn">Reintentar</button>
+    </div>
+  `;
+  warningEl.style.display = 'block';
+
+  const retryBtn = document.getElementById('retryFeedBtn');
+  if (retryBtn) {
+    retryBtn.addEventListener('click', () => loadVideos(true));
+  }
+}
+
+async function fetchChannelStandardRss(channel, bustCache) {
+  const cleanId = (channel.id || '').trim();
+  const isStandardChannel = cleanId.startsWith('UC');
+  const rssUrl = isStandardChannel
+    ? `https://www.youtube.com/feeds/videos.xml?playlist_id=UULF${cleanId.slice(2)}`
+    : `https://www.youtube.com/feeds/videos.xml?channel_id=${cleanId}`;
+
+  try {
+    const { entries } = await fetchFeedEntries(rssUrl, { timeout: 15000, bustCache });
+    // Para canales no-UC, descartar explícitamente Shorts del RSS general
+    const filtered = isStandardChannel
+      ? entries
+      : entries.filter(e => !(e.link || '').includes('/shorts/'));
+    return { entries: filtered, failed: false, rawCount: entries.length };
+  } catch (err) {
+    // UULF devuelve 404 cuando el canal tiene 0 videos estándar publicados (p. ej. solo Shorts)
+    if (isStandardChannel && err?.status === 404) {
+      return { entries: [], failed: false, rawCount: 0 };
+    }
+    return { entries: [], failed: true, rawCount: 0, error: err };
+  }
+}
+
+async function fetchPlaylistHtmlWithRetry(playlistId, { timeout = 22000, bustCache = true, attempts = 2 } = {}) {
+  const htmlUrl = `https://www.youtube.com/playlist?list=${encodeURIComponent(playlistId)}&hl=en`;
+  let lastError = null;
+
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    try {
+      const res = await fetchProxy(htmlUrl, { timeout, bustCache });
+      if (res.status === 404 || res.status === 403 || res.status === 400) {
+        return { entries: [], notFound: true, status: res.status };
       }
+      if (res.ok) {
+        const parsed = parsePlaylistHtml(await res.text(), playlistId);
+        return { ...parsed, notFound: false };
+      }
+      lastError = new Error(`Estado HTTP ${res.status}`);
+      lastError.status = res.status;
+    } catch (err) {
+      lastError = err;
+    }
+    if (attempt < attempts - 1) {
+      await new Promise(resolve => setTimeout(resolve, 500));
+    }
+  }
+  throw lastError || new Error('No se pudo obtener la página de la playlist.');
+}
+
+async function fetchChannelExtendedUulfHtml(channel) {
+  const cleanId = (channel.id || '').trim();
+  if (!cleanId.startsWith('UC')) return null;
+
+  try {
+    // No usar cache-buster en el HTML extendido (~2.2MB) porque los 15 más recientes ya vienen frescos vía RSS
+    return await fetchPlaylistHtmlWithRetry(`UULF${cleanId.slice(2)}`, { timeout: 20000, bustCache: false, attempts: 2 });
+  } catch (err) {
+    return null;
+  }
+}
+
+function mergeChannelCandidates(channel, rssEntries, htmlEntries, durationCache) {
+  const merged = new Map();
+  let lastDateMs = Date.now();
+
+  // 1. Base RSS (los 15 videos estándar más recientes con fecha ISO exacta, título canónico y descripción)
+  (rssEntries || []).forEach(rssItem => {
+    const parsedMs = rssItem.date ? Date.parse(rssItem.date) : NaN;
+    if (!isNaN(parsedMs)) lastDateMs = Math.min(lastDateMs, parsedMs);
+    merged.set(rssItem.videoId, {
+      videoId: rssItem.videoId,
+      title: rssItem.title || 'Sin título',
+      thumbnail: rssItem.thumbnail || `https://i.ytimg.com/vi/${rssItem.videoId}/hqdefault.jpg`,
+      date: rssItem.date || new Date(lastDateMs).toISOString(),
+      description: rssItem.description || '',
+      durationSeconds: null
     });
-    library = cleanLibrary;
+  });
 
-    discarded = data.discarded || [];
-    const minDuration = data.minDuration !== undefined ? data.minDuration : 10;
-    const sliceCount = data.sliceCount !== undefined ? data.sliceCount : 5;
-    const offsetCount = data.offsetCount !== undefined ? data.offsetCount : 0;
-    channels = data.channels || [];
-    updateChannelFilterOptions();
+  // 2. Enriquecer con duraciones y ampliar ventana hasta 100 videos desde UULF HTML
+  (htmlEntries || []).forEach(item => {
+    if (item.isShort || item.isLiveOrUpcoming) return;
+    if (typeof item.durationSeconds === 'number' && durationCache) {
+      durationCache[item.videoId] = item.durationSeconds;
+    }
 
-    if (channels.length === 0) {
-      allVideos = [];
-      updateChannelFilterOptions();
-      renderVideos();
+    const existing = merged.get(item.videoId);
+    if (existing) {
+      if (existing.durationSeconds === null && typeof item.durationSeconds === 'number') {
+        existing.durationSeconds = item.durationSeconds;
+      }
       return;
     }
 
-    allVideos = [];
-    
-    const fetchPromises = channels.map(async (channel) => {
-      try {
-        const rssUrl = `https://www.youtube.com/feeds/videos.xml?channel_id=${channel.id}`;
-        const { entries: rawEntries } = await fetchFeedEntries(rssUrl, { bustCache: forceRefresh });
-        const entries = rawEntries.slice(offsetCount, offsetCount + sliceCount);
-
-        const entryPromises = entries.map(async (entry) => {
-          const videoId = entry.videoId;
-          const title = entry.title || 'Sin título';
-          const date = entry.date || new Date().toISOString();
-          const desc = entry.description || '';
-          const thumbnail = entry.thumbnail || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
-
-          if (videoId) {
-            if (library.some(libVid => libVid.id === videoId) || discarded.includes(videoId)) {
-              return;
-            }
-            const textToAnalyze = `${title} ${desc}`.toLowerCase();
-            const durationSeconds = await getVideoDuration(videoId);
-            
-            if (durationSeconds !== null && (durationSeconds / 60) < minDuration) {
-              return;
-            }
-
-            allVideos.push({
-              id: videoId,
-              title: title,
-              thumbnail: thumbnail,
-              channelName: channel.name,
-              priority: channel.priority,
-              date: date,
-              types: classifyTextMultiple(textToAnalyze, CATEGORIES),
-              level: classifyText(textToAnalyze, LEVELS) || 'basic',
-              durationSeconds: durationSeconds
-            });
-          }
-        });
-
-        await Promise.all(entryPromises);
-      } catch (error) {
-        console.error('Error leyendo el RSS del canal:', channel.name, error);
-      }
-    });
-
-    await Promise.all(fetchPromises);
-
-    const corsWarningEl = document.getElementById('corsWarning');
-    if (corsWarningEl) {
-      corsWarningEl.style.display = durationFetchFailed ? 'block' : 'none';
+    const itemMs = item.date ? Date.parse(item.date) : NaN;
+    if (!isNaN(itemMs)) {
+      lastDateMs = Math.min(lastDateMs - 1000, itemMs);
+    } else {
+      lastDateMs -= 1000;
     }
 
-    allVideos.sort((a, b) => {
-      if (a.priority !== b.priority) {
-        return a.priority - b.priority; 
+    merged.set(item.videoId, {
+      videoId: item.videoId,
+      title: item.title || 'Sin título',
+      thumbnail: item.thumbnail || `https://i.ytimg.com/vi/${item.videoId}/hqdefault.jpg`,
+      date: new Date(lastDateMs).toISOString(),
+      description: '',
+      durationSeconds: item.durationSeconds ?? null
+    });
+  });
+
+  return Array.from(merged.values()).map(item => ({
+    ...item,
+    channelName: channel.name,
+    priority: channel.priority
+  }));
+}
+
+async function selectChannelFeedVideos(candidates, {
+  offsetCount,
+  sliceCount,
+  minDuration,
+  libraryIds,
+  discardedIds,
+  durationCache
+}) {
+  const unreviewed = candidates.filter(
+    item => item.videoId && !libraryIds.has(item.videoId) && !discardedIds.has(item.videoId)
+  );
+  const neededValid = offsetCount + sliceCount;
+  const validVideos = [];
+
+  for (const item of unreviewed) {
+    let durationSeconds = item.durationSeconds;
+    if (durationSeconds === null || durationSeconds === undefined) {
+      durationSeconds = await resolveVideoDuration(item.videoId, durationCache);
+    }
+
+    if (durationSeconds !== null && (durationSeconds / 60) < minDuration) {
+      continue;
+    }
+
+    const textToAnalyze = `${item.title} ${item.description || ''}`.toLowerCase();
+    validVideos.push({
+      id: item.videoId,
+      title: item.title,
+      thumbnail: item.thumbnail,
+      channelName: item.channelName,
+      priority: item.priority,
+      date: item.date,
+      types: classifyTextMultiple(textToAnalyze, CATEGORIES),
+      level: classifyText(textToAnalyze, LEVELS) || 'basic',
+      durationSeconds: durationSeconds
+    });
+
+    if (validVideos.length >= neededValid) {
+      break;
+    }
+  }
+
+  return validVideos.slice(offsetCount, offsetCount + sliceCount);
+}
+
+function finalizeFeedResults(collectedVideos, failedChannels, partialChannels) {
+  const sorted = [...collectedVideos].sort((a, b) => {
+    if (a.priority !== b.priority) {
+      return a.priority - b.priority;
+    }
+    return new Date(b.date).getTime() - new Date(a.date).getTime();
+  });
+
+  const seenIds = new Set();
+  allVideos = sorted.filter(v => {
+    if (seenIds.has(v.id)) return false;
+    seenIds.add(v.id);
+    return true;
+  });
+
+  const corsWarningEl = document.getElementById('corsWarning');
+  if (corsWarningEl) {
+    corsWarningEl.style.display = durationFetchFailed ? 'block' : 'none';
+  }
+  renderFeedWarnings(failedChannels, partialChannels);
+  updateChannelFilterOptions();
+  renderVideos();
+}
+
+async function loadVideos(forceRefresh = true) {
+  const myToken = ++activeFeedLoadToken;
+  durationFetchFailed = false;
+  const videoListEl = document.getElementById('videoList');
+  videoListEl.innerHTML = '<div class="loading-placeholder">Cargando videos de YouTube...</div>';
+  renderFeedWarnings([], []);
+
+  const data = await new Promise((resolve) => {
+    storage.get(['channels', 'minDuration', 'sliceCount', 'offsetCount', 'discarded', 'library'], resolve);
+  });
+  if (myToken !== activeFeedLoadToken) return;
+
+  const rawLibrary = data.library || [];
+  const uniqueIds = new Set();
+  const cleanLibrary = [];
+  rawLibrary.forEach(item => {
+    if (item && item.id && !uniqueIds.has(item.id)) {
+      uniqueIds.add(item.id);
+      if (!item.category) {
+        item.category = (Array.isArray(item.types) && item.types.length > 0) ? item.types[0] : (item.type || 'unknown');
       }
-      return new Date(b.date).getTime() - new Date(a.date).getTime();
-    });
+      item.channelName = (item.channelName || 'Manual').trim();
+      if (item.customTags === undefined) {
+        item.customTags = (item.customTag && typeof item.customTag === 'string') ? [item.customTag] : [];
+      } else if (!Array.isArray(item.customTags)) {
+        item.customTags = [];
+      }
+      cleanLibrary.push(item);
+    }
+  });
+  library = cleanLibrary;
 
-    // Deduplicación estricta de videos en el Feed por ID
-    const feedUniqueIds = new Set();
-    allVideos = allVideos.filter(v => {
-      if (feedUniqueIds.has(v.id)) return false;
-      feedUniqueIds.add(v.id);
-      return true;
-    });
+  discarded = data.discarded || [];
+  const minDuration = data.minDuration !== undefined ? data.minDuration : 10;
+  const sliceCount = Math.max(1, data.sliceCount !== undefined ? data.sliceCount : 5);
+  const offsetCount = Math.max(0, data.offsetCount !== undefined ? data.offsetCount : 0);
+  channels = data.channels || [];
+  updateChannelFilterOptions();
 
+  if (channels.length === 0) {
+    allVideos = [];
     updateChannelFilterOptions();
     renderVideos();
+    return;
+  }
+
+  const libraryIds = new Set(library.map(v => v.id));
+  const discardedIds = new Set(discarded);
+  const durationCache = loadDurationCache();
+  const neededWindow = offsetCount + sliceCount;
+  const bustCache = Boolean(forceRefresh);
+
+  // Fase 1: Obtener RSS UULF (videos estándar sin Shorts ni directos) en pool controlado
+  let rssDone = 0;
+  const channelStates = await runWithConcurrency(channels, 3, async (channel) => {
+    const rssResult = await fetchChannelStandardRss(channel, bustCache);
+    rssDone++;
+    if (myToken === activeFeedLoadToken) {
+      videoListEl.innerHTML = `<div class="loading-placeholder">Cargando videos recientes (${rssDone}/${channels.length} canales)...</div>`;
+    }
+    return { channel, rssResult, htmlEntries: null, htmlFailed: false };
   });
+
+  if (myToken !== activeFeedLoadToken) return;
+
+  // Fase 2: Extender hasta 100 videos vía UULF HTML para canales que lo requieran (p. ej. sliceCount > 15 o pocos disponibles en los primeros 15)
+  const statesNeedingExtended = channelStates.filter(state => {
+    if (!state.channel.id?.trim().startsWith('UC')) return false;
+    const availableRssCount = state.rssResult.entries.filter(
+      e => !libraryIds.has(e.videoId) && !discardedIds.has(e.videoId)
+    ).length;
+    if (state.rssResult.failed) return true;
+    return state.rssResult.rawCount >= 15 && availableRssCount < neededWindow;
+  });
+
+  if (statesNeedingExtended.length > 0) {
+    let extDone = 0;
+    videoListEl.innerHTML = `<div class="loading-placeholder">Ampliando historial y duraciones (0/${statesNeedingExtended.length} canales)...</div>`;
+    await runWithConcurrency(statesNeedingExtended, 2, async (state) => {
+      if (myToken !== activeFeedLoadToken) return;
+      const htmlResult = await fetchChannelExtendedUulfHtml(state.channel);
+      extDone++;
+      if (myToken === activeFeedLoadToken) {
+        videoListEl.innerHTML = `<div class="loading-placeholder">Ampliando historial y duraciones (${extDone}/${statesNeedingExtended.length} canales)...</div>`;
+      }
+      if (htmlResult && !htmlResult.notFound) {
+        state.htmlEntries = htmlResult.entries || [];
+      } else if (!htmlResult) {
+        state.htmlFailed = true;
+      }
+    });
+  }
+
+  if (myToken !== activeFeedLoadToken) return;
+
+  // Fase 3: Consolidar, resolver duraciones faltantes (con pool acotado), filtrar antes del corte y aplicar sliceCount
+  const failedChannels = [];
+  const partialChannels = [];
+
+  const perChannelVideos = await runWithConcurrency(channelStates, 3, async (state) => {
+    const hasRss = !state.rssResult.failed;
+    const hasHtml = Array.isArray(state.htmlEntries);
+
+    if (!hasRss && !hasHtml) {
+      failedChannels.push(state.channel.name);
+      return [];
+    }
+    if (state.htmlFailed && neededWindow > 15) {
+      partialChannels.push(state.channel.name);
+    }
+
+    const candidates = mergeChannelCandidates(
+      state.channel,
+      state.rssResult.entries,
+      state.htmlEntries,
+      durationCache
+    );
+
+    return selectChannelFeedVideos(candidates, {
+      offsetCount,
+      sliceCount,
+      minDuration,
+      libraryIds,
+      discardedIds,
+      durationCache
+    });
+  });
+
+  if (myToken !== activeFeedLoadToken) return;
+
+  saveDurationCache(durationCache);
+  const collectedVideos = perChannelVideos.flat();
+  finalizeFeedResults(collectedVideos, failedChannels, partialChannels);
 }
 
 function classifyText(text, dictionary) {
@@ -1866,6 +2163,44 @@ function parseDurationText(durationText) {
   return parts.reduce((total, part) => (total * 60) + part, 0);
 }
 
+function parseRelativeTimeText(relativeText, tieBreakIndex = 0) {
+  const baseMs = Date.now() - (tieBreakIndex * 1000);
+  if (!relativeText || typeof relativeText !== 'string') {
+    return new Date(baseMs).toISOString();
+  }
+  const clean = relativeText.trim().toLowerCase();
+  const unitMs = {
+    s: 1000, sec: 1000, second: 1000, seconds: 1000,
+    m: 60 * 1000, min: 60 * 1000, minute: 60 * 1000, minutes: 60 * 1000,
+    h: 3600 * 1000, hr: 3600 * 1000, hour: 3600 * 1000, hours: 3600 * 1000,
+    d: 86400 * 1000, day: 86400 * 1000, days: 86400 * 1000,
+    w: 7 * 86400 * 1000, wk: 7 * 86400 * 1000, week: 7 * 86400 * 1000, weeks: 7 * 86400 * 1000,
+    mo: 30 * 86400 * 1000, month: 30 * 86400 * 1000, months: 30 * 86400 * 1000,
+    y: 365 * 86400 * 1000, yr: 365 * 86400 * 1000, year: 365 * 86400 * 1000, years: 365 * 86400 * 1000
+  };
+  const match = clean.match(/(\d+)\s*(mo|wk|hr|sec|min|yr|seconds?|minutes?|hours?|days?|weeks?|months?|years?|[smhdwy])\s*ago/);
+  if (match) {
+    const qty = parseInt(match[1], 10);
+    const mult = unitMs[match[2]] || 86400 * 1000;
+    return new Date(baseMs - (qty * mult)).toISOString();
+  }
+  return new Date(baseMs).toISOString();
+}
+
+function extractRelativeTimeFromRows(rows) {
+  for (const row of (rows || [])) {
+    for (const part of (row.metadataParts || [])) {
+      const candidates = [part?.accessibilityLabel, part?.text?.content];
+      for (const txt of candidates) {
+        if (txt && /\bago\b/i.test(txt)) {
+          return txt.trim();
+        }
+      }
+    }
+  }
+  return '';
+}
+
 function extractJsonObjectAfter(source, marker) {
   const markerIdx = source.indexOf(marker);
   if (markerIdx === -1) return null;
@@ -1962,20 +2297,32 @@ function parsePlaylistHtml(html, playlistId) {
         const title = vm.metadata?.lockupMetadataViewModel?.title?.content?.trim() || `Video (${videoId})`;
         const overlays = vm.contentImage?.thumbnailViewModel?.overlays || [];
         let durationText = '';
+        let badgeStyle = '';
         for (const ov of overlays) {
-          const badge = ov?.thumbnailBottomOverlayViewModel?.badges?.[0]?.thumbnailBadgeViewModel?.text;
-          if (badge) {
-            durationText = badge;
+          const badge = ov?.thumbnailBottomOverlayViewModel?.badges?.[0]?.thumbnailBadgeViewModel;
+          if (badge?.text || badge?.badgeStyle) {
+            durationText = badge.text || '';
+            badgeStyle = badge.badgeStyle || '';
             break;
           }
         }
+        const rows = vm.metadata?.lockupMetadataViewModel?.metadata?.contentMetadataViewModel?.metadataRows || [];
+        const relTimeText = extractRelativeTimeFromRows(rows);
+        const isShort = /SHORTS/i.test(durationText) || vm.contentType === 'LOCKUP_CONTENT_TYPE_SHORT';
+        const isLiveOrUpcoming =
+          /^(LIVE|UPCOMING|PREMIERE|EN VIVO|PRÓXIMAMENTE)$/i.test(durationText.trim()) ||
+          badgeStyle === 'THUMBNAIL_OVERLAY_BADGE_STYLE_LIVE' ||
+          /\b(streamed|premieres|scheduled|upcoming)\b/i.test(relTimeText);
+
         entries.push({
           videoId,
           title,
           channelName: extractChannelFromLockup(vm, playlistOwner || playlistTitle),
           durationSeconds: parseDurationText(durationText),
+          isShort,
+          isLiveOrUpcoming,
           thumbnail: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
-          date: null
+          date: relTimeText ? parseRelativeTimeText(relTimeText, entries.length) : null
         });
       }
       return;
@@ -1991,16 +2338,26 @@ function parsePlaylistHtml(html, playlistId) {
           pvr.title?.simpleText?.trim() ||
           `Video (${videoId})`;
         const channelName = pvr.shortBylineText?.runs?.[0]?.text?.trim() || playlistOwner || playlistTitle || 'Playlist';
+        const lengthSimple = pvr.lengthText?.simpleText || '';
         const durationSeconds = pvr.lengthSeconds
           ? parseInt(pvr.lengthSeconds, 10)
-          : parseDurationText(pvr.lengthText?.simpleText);
+          : parseDurationText(lengthSimple);
+        const videoInfoText = pvr.videoInfo?.runs?.map(r => r.text).join(' ') || '';
+        const isShort = /SHORTS/i.test(lengthSimple);
+        const isLiveOrUpcoming =
+          Boolean(pvr.upcomingEventData) ||
+          /^(LIVE|UPCOMING|PREMIERE)$/i.test(lengthSimple.trim()) ||
+          /\b(streamed|premieres|scheduled)\b/i.test(videoInfoText);
+
         entries.push({
           videoId,
           title,
           channelName,
           durationSeconds: isNaN(durationSeconds) ? null : durationSeconds,
+          isShort,
+          isLiveOrUpcoming,
           thumbnail: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
-          date: null
+          date: videoInfoText ? parseRelativeTimeText(videoInfoText, entries.length) : null
         });
       }
       return;
@@ -2065,19 +2422,18 @@ async function addPlaylistByUrl(playlistId, addBtn) {
   addBtn.textContent = 'Importando Playlist...';
 
   try {
-    const htmlUrl = `https://www.youtube.com/playlist?list=${encodeURIComponent(playlistId)}&hl=en`;
     const rssUrl = `https://www.youtube.com/feeds/videos.xml?playlist_id=${encodeURIComponent(playlistId)}`;
 
-    // Cargar HTML (hasta 100 videos + duraciones) y RSS (fechas y títulos originales de los primeros 15) en paralelo
+    // Cargar HTML (hasta 100 videos + duraciones, con reintento) y RSS (fechas y títulos originales de los primeros 15) en paralelo
     const [htmlSettled, rssSettled] = await Promise.allSettled([
       (async () => {
-        const res = await fetchProxy(htmlUrl, { timeout: 10000, bustCache: true });
-        if (!res.ok) {
-          const err = new Error(`Estado HTTP ${res.status}`);
-          err.status = res.status;
+        const parsed = await fetchPlaylistHtmlWithRetry(playlistId, { timeout: 22000, bustCache: true, attempts: 2 });
+        if (parsed.notFound) {
+          const err = new Error(`Estado HTTP ${parsed.status || 404}`);
+          err.status = parsed.status || 404;
           throw err;
         }
-        return parsePlaylistHtml(await res.text(), playlistId);
+        return parsed;
       })(),
       fetchFeedEntries(rssUrl, { timeout: 8000, bustCache: true })
     ]);

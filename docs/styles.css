@@ -1016,6 +1016,33 @@ select.badge {
   font-style: italic;
 }
 
+.feed-warning-banner {
+  background-color: rgba(245, 158, 11, 0.1);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  color: var(--text-title);
+  padding: 10px 14px;
+  margin-bottom: 16px;
+  border-radius: 8px;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.feed-retry-btn {
+  background-color: rgba(245, 158, 11, 0.2);
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  color: var(--text-title);
+  padding: 5px 12px;
+  font-size: 12px;
+  border-radius: 6px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.feed-retry-btn:hover {
+  background-color: rgba(245, 158, 11, 0.32);
+  box-shadow: none;
+}
+
 /* Button groups */
 .button-group {
   display: flex;

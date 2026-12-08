@@ -58,6 +58,9 @@
           <div style="margin-top: 8px; opacity: 0.9;">YouTube bloquea las solicitudes de duración desde webs estáticas. Si notas que videos cortos siguen apareciendo, puedes instalar una extensión de CORS en tu navegador (como <em>Allow CORS</em>) o utilizar el filtro desactivando la protección en tu navegador.</div>
         </details>
 
+        <!-- Feed Channel Failure Warning Banner -->
+        <div id="feedErrorWarning" class="feed-warning-banner" style="display: none;"></div>
+
         <!-- Filters Bar -->
         <div class="filters-bar">
           <div class="filter-group">
@@ -163,12 +166,12 @@
               <input type="number" id="minDuration" value="10" min="0">
             </div>
             <div class="form-group-row">
-              <label for="sliceCount">Cantidad de videos por canal:</label>
-              <input type="number" id="sliceCount" value="5" min="1" max="15">
+              <label for="sliceCount">Cantidad de videos disponibles por canal:</label>
+              <input type="number" id="sliceCount" value="5" min="1" max="100">
             </div>
             <div class="form-group-row">
               <label for="offsetCount">Videos a omitir al inicio (Offset):</label>
-              <input type="number" id="offsetCount" value="0" min="0" max="14">
+              <input type="number" id="offsetCount" value="0" min="0" max="99">
             </div>
           </div>
 
