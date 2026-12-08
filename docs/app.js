@@ -62,6 +62,8 @@ const storage = {
     callback(result);
   },
   set: async (data, callback) => {
+    let ok = true;
+    let error = null;
     if (currentUser) {
       // Guardar en Firestore
       try {
@@ -70,14 +72,23 @@ const storage = {
         await setDoc(docRef, data, { merge: true });
       } catch (err) {
         console.error("Error writing to Firestore:", err);
+        ok = false;
+        error = err;
       }
     } else {
       // Guardar en LocalStorage
-      Object.entries(data).forEach(([key, value]) => {
-        localStorage.setItem('yt_fitness_' + key, JSON.stringify(value));
-      });
+      try {
+        Object.entries(data).forEach(([key, value]) => {
+          localStorage.setItem('yt_fitness_' + key, JSON.stringify(value));
+        });
+      } catch (err) {
+        console.error("Error writing to LocalStorage:", err);
+        ok = false;
+        error = err;
+      }
     }
-    if (callback) callback();
+    if (callback) callback(ok, error);
+    return { ok, error };
   },
   getAll: async (callback) => {
     if (currentUser) {
@@ -166,10 +177,220 @@ let selectedExcludeTags = [];
 let presetFilters = [];
 let activePresetFilterId = '';
 
-// Helper function to bypass CORS using a free proxy
-async function fetchProxy(url) {
-  const proxyUrl = `https://api.allorigins.win/raw?url=${encodeURIComponent(url)}`;
-  return fetch(proxyUrl);
+// Helpers de red resilientes (Timeout + Cascada de Proxies CORS)
+async function fetchWithTimeout(url, options = {}, timeout = 8000) {
+  const controller = new AbortController();
+  const id = setTimeout(() => controller.abort(), timeout);
+  try {
+    const response = await fetch(url, {
+      ...options,
+      signal: controller.signal
+    });
+    clearTimeout(id);
+    return response;
+  } catch (e) {
+    clearTimeout(id);
+    throw e;
+  }
+}
+
+function appendCacheBuster(url) {
+  try {
+    const parsed = new URL(url);
+    parsed.searchParams.set('_cb', Date.now().toString());
+    return parsed.toString();
+  } catch (e) {
+    const sep = url.includes('?') ? '&' : '?';
+    return `${url}${sep}_cb=${Date.now()}`;
+  }
+}
+
+function isProxyErrorHtml(bodyText) {
+  if (!bodyText) return true;
+  return (
+    bodyText.includes('cf-error-details') ||
+    /allorigins\.win\s*\|\s*52\d/i.test(bodyText) ||
+    (bodyText.includes('Connection timed out') && bodyText.includes('Cloudflare')) ||
+    bodyText.includes('Attention Required! | Cloudflare')
+  );
+}
+
+function isValidProxyPayload(targetUrl, bodyText) {
+  if (isProxyErrorHtml(bodyText)) return false;
+  if (targetUrl.includes('/feeds/videos.xml')) {
+    return bodyText.includes('<feed') || bodyText.includes('<entry');
+  }
+  return bodyText.trim().length > 0;
+}
+
+async function fetchProxy(url, { timeout = 8000, bustCache = false } = {}) {
+  const targetUrl = bustCache ? appendCacheBuster(url) : url;
+  const proxies = [
+    { type: 'raw', build: (u) => `https://allorigins.hexlet.app/raw?url=${encodeURIComponent(u)}` },
+    { type: 'raw', build: (u) => `https://api.allorigins.win/raw?url=${encodeURIComponent(u)}` },
+    { type: 'json_get', build: (u) => `https://api.allorigins.win/get?url=${encodeURIComponent(u)}` }
+  ];
+
+  let lastStatusResponse = null;
+
+  for (const proxy of proxies) {
+    try {
+      const res = await fetchWithTimeout(proxy.build(targetUrl), { cache: 'no-store' }, timeout);
+      if (proxy.type === 'json_get') {
+        if (!res.ok) continue;
+        const data = await res.json();
+        const httpCode = data?.status?.http_code || 200;
+        if (httpCode === 404 || httpCode === 403 || httpCode === 400) {
+          lastStatusResponse = { ok: false, status: httpCode, text: async () => '' };
+          continue;
+        }
+        if (typeof data?.contents === 'string' && isValidProxyPayload(targetUrl, data.contents)) {
+          return { ok: true, status: 200, text: async () => data.contents };
+        }
+      } else {
+        const bodyText = await res.text();
+        if ((res.status === 404 || res.status === 403 || res.status === 400) && !isProxyErrorHtml(bodyText)) {
+          lastStatusResponse = { ok: false, status: res.status, text: async () => bodyText };
+          continue;
+        }
+        if (res.ok && isValidProxyPayload(targetUrl, bodyText)) {
+          return { ok: true, status: res.status, text: async () => bodyText };
+        }
+      }
+    } catch (err) {
+      // Continuar con el siguiente proxy de respaldo
+    }
+  }
+
+  if (lastStatusResponse) {
+    return lastStatusResponse;
+  }
+  throw new Error('No se pudo conectar con YouTube a través de los proxies CORS.');
+}
+
+function getXmlTagText(parent, nsUri, localName, qualifiedName) {
+  if (!parent) return '';
+  if (nsUri) {
+    const nsNodes = parent.getElementsByTagNameNS(nsUri, localName);
+    if (nsNodes && nsNodes.length > 0 && nsNodes[0].textContent) {
+      return nsNodes[0].textContent.trim();
+    }
+  }
+  const qNodes = qualifiedName ? parent.getElementsByTagName(qualifiedName) : null;
+  if (qNodes && qNodes.length > 0 && qNodes[0].textContent) {
+    return qNodes[0].textContent.trim();
+  }
+  const lNodes = parent.getElementsByTagName(localName);
+  if (lNodes && lNodes.length > 0 && lNodes[0].textContent) {
+    return lNodes[0].textContent.trim();
+  }
+  return '';
+}
+
+function parseRssXml(xmlText) {
+  const parser = new DOMParser();
+  const xmlDoc = parser.parseFromString(xmlText, 'text/xml');
+  if (xmlDoc.getElementsByTagName('parsererror').length > 0) {
+    throw new Error('El feed RSS recibido no tiene un formato XML válido.');
+  }
+
+  const feedTitle = xmlDoc.getElementsByTagName('title')[0]?.textContent?.trim() || '';
+  const rawEntries = Array.from(xmlDoc.getElementsByTagName('entry'));
+  const YT_NS = 'http://www.youtube.com/xml/schemas/2015';
+  const MRSS_NS = 'http://search.yahoo.com/mrss/';
+
+  const entries = rawEntries.map((entry) => {
+    let videoId = getXmlTagText(entry, YT_NS, 'videoId', 'yt:videoId');
+    if (!videoId) {
+      const atomId = entry.getElementsByTagName('id')[0]?.textContent || '';
+      const idMatch = atomId.match(/yt:video:([a-zA-Z0-9_-]{11})/);
+      if (idMatch) videoId = idMatch[1];
+    }
+    if (!videoId) {
+      const linkHref = entry.getElementsByTagName('link')[0]?.getAttribute('href') || '';
+      videoId = extractVideoId(linkHref) || '';
+    }
+
+    const title = entry.getElementsByTagName('title')[0]?.textContent?.trim() || '';
+    const date = entry.getElementsByTagName('published')[0]?.textContent?.trim() || new Date().toISOString();
+    const author = entry.getElementsByTagName('author')[0]?.getElementsByTagName('name')[0]?.textContent?.trim() || '';
+
+    const mediaGroup =
+      entry.getElementsByTagNameNS(MRSS_NS, 'group')[0] ||
+      entry.getElementsByTagName('media:group')[0] ||
+      entry;
+    const description = getXmlTagText(mediaGroup, MRSS_NS, 'description', 'media:description');
+    const thumbEl =
+      mediaGroup.getElementsByTagNameNS(MRSS_NS, 'thumbnail')[0] ||
+      mediaGroup.getElementsByTagName('media:thumbnail')[0];
+    const thumbnail = thumbEl?.getAttribute('url') || (videoId ? `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg` : '');
+
+    return { videoId, title, date, author, description, thumbnail };
+  }).filter(item => Boolean(item.videoId));
+
+  return { title: feedTitle, entries };
+}
+
+function normalizeRssJsonDate(pubDate) {
+  if (!pubDate) return new Date().toISOString();
+  const parsed = new Date(pubDate.includes('T') ? pubDate : `${pubDate.replace(' ', 'T')}Z`);
+  return isNaN(parsed.getTime()) ? new Date().toISOString() : parsed.toISOString();
+}
+
+async function fetchFeedEntries(rssUrl, { timeout = 8000, bustCache = false } = {}) {
+  let lastError = null;
+
+  try {
+    const response = await fetchProxy(rssUrl, { timeout, bustCache });
+    if (response.ok) {
+      const text = await response.text();
+      return parseRssXml(text);
+    }
+    const err = new Error(`YouTube devolvió el estado HTTP ${response.status}.`);
+    err.status = response.status;
+    lastError = err;
+    if (response.status === 404 || response.status === 403) {
+      throw err;
+    }
+  } catch (err) {
+    lastError = err;
+    if (err?.status === 404 || err?.status === 403) {
+      throw err;
+    }
+  }
+
+  // Fallback estructurado vía rss2json si los proxies XML están caídos
+  try {
+    const cleanRssUrl = bustCache ? appendCacheBuster(rssUrl) : rssUrl;
+    const rss2JsonUrl = `https://api.rss2json.com/v1/api.json?count=25&rss_url=${encodeURIComponent(cleanRssUrl)}`;
+    const res = await fetchWithTimeout(rss2JsonUrl, { cache: 'no-store' }, timeout);
+    if (res.ok) {
+      const data = await res.json();
+      if (data?.status === 'ok' && Array.isArray(data.items)) {
+        const entries = data.items.map((item) => {
+          const guidMatch = (item.guid || '').match(/yt:video:([a-zA-Z0-9_-]{11})/);
+          const videoId = extractVideoId(item.link) || (guidMatch ? guidMatch[1] : '');
+          return {
+            videoId,
+            title: (item.title || '').trim(),
+            date: normalizeRssJsonDate(item.pubDate),
+            author: (item.author || '').trim(),
+            description: (item.description || '').replace(/<[^>]+>/g, ' ').trim(),
+            thumbnail: item.thumbnail || (videoId ? `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg` : '')
+          };
+        }).filter(item => Boolean(item.videoId));
+
+        return {
+          title: data.feed?.title?.trim() || '',
+          entries
+        };
+      }
+    }
+  } catch (fallbackErr) {
+    console.warn('Fallback rss2json no disponible:', fallbackErr);
+  }
+
+  throw lastError || new Error('No se pudo obtener el feed RSS de YouTube.');
 }
 
 document.addEventListener('DOMContentLoaded', () => {
@@ -211,7 +432,7 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   // Load configuration & videos
-  document.getElementById('refreshBtn').addEventListener('click', loadVideos);
+  document.getElementById('refreshBtn').addEventListener('click', () => loadVideos(true));
   document.getElementById('typeFilter').addEventListener('change', renderVideos);
   document.getElementById('levelFilter').addEventListener('change', renderVideos);
   document.getElementById('channelFilter').addEventListener('change', renderVideos);
@@ -329,8 +550,17 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
-  // Manual Add Video
+  // Manual Add Video / Playlist (clic y tecla Enter)
   document.getElementById('addVideoUrlBtn').addEventListener('click', addVideoByUrl);
+  const videoUrlInputEl = document.getElementById('videoUrlInput');
+  if (videoUrlInputEl) {
+    videoUrlInputEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        addVideoByUrl();
+      }
+    });
+  }
 
   // Setup Config Page Event Listeners
   document.getElementById('addChannelBtn').addEventListener('click', () => {
@@ -405,7 +635,11 @@ document.addEventListener('DOMContentLoaded', () => {
       try {
         const importedData = JSON.parse(event.target.result);
         if (importedData && typeof importedData === 'object') {
-          storage.set(importedData, () => {
+          storage.set(importedData, (ok) => {
+            if (!ok) {
+              alert('Error al guardar la copia de seguridad en la nube. Revisa tu conexión e inténtalo de nuevo.');
+              return;
+            }
             alert('Copia de seguridad importada correctamente. La página se actualizará.');
             window.location.reload();
           });
@@ -1044,22 +1278,6 @@ function updateFilterButtonLabels() {
 
 let durationFetchFailed = false;
 
-async function fetchWithTimeout(url, options = {}, timeout = 2500) {
-  const controller = new AbortController();
-  const id = setTimeout(() => controller.abort(), timeout);
-  try {
-    const response = await fetch(url, {
-      ...options,
-      signal: controller.signal
-    });
-    clearTimeout(id);
-    return response;
-  } catch (e) {
-    clearTimeout(id);
-    throw e;
-  }
-}
-
 async function getVideoDuration(videoId) {
   try {
     let response;
@@ -1067,8 +1285,8 @@ async function getVideoDuration(videoId) {
     try {
       response = await fetchWithTimeout(`https://www.youtube.com/watch?v=${videoId}`, {}, 2000);
     } catch (e) {
-      // 2. Si falla (CORS o timeout), intentamos vía proxy
-      response = await fetchWithTimeout(`https://api.allorigins.win/raw?url=${encodeURIComponent(`https://www.youtube.com/watch?v=${videoId}`)}`, {}, 2500);
+      // 2. Si falla (CORS o timeout), intentamos vía cascada de proxies
+      response = await fetchProxy(`https://www.youtube.com/watch?v=${videoId}`, { timeout: 3500 });
     }
 
     if (!response.ok) {
@@ -1098,7 +1316,7 @@ function formatDuration(seconds) {
   return `${mins}:${secs.toString().padStart(2, '0')}`;
 }
 
-async function loadVideos() {
+async function loadVideos(forceRefresh = false) {
   durationFetchFailed = false; // Reset flag on reload
   const videoListEl = document.getElementById('videoList');
   videoListEl.innerHTML = '<div class="loading-placeholder">Cargando videos de YouTube...</div>';
@@ -1155,28 +1373,21 @@ async function loadVideos() {
     const fetchPromises = channels.map(async (channel) => {
       try {
         const rssUrl = `https://www.youtube.com/feeds/videos.xml?channel_id=${channel.id}`;
-        const response = await fetchProxy(rssUrl);
-        const text = await response.text();
-        
-        const parser = new DOMParser();
-        const xmlDoc = parser.parseFromString(text, "text/xml");
-        
-        const entries = Array.from(xmlDoc.getElementsByTagName('entry')).slice(offsetCount, offsetCount + sliceCount); 
-        
+        const { entries: rawEntries } = await fetchFeedEntries(rssUrl, { bustCache: forceRefresh });
+        const entries = rawEntries.slice(offsetCount, offsetCount + sliceCount);
+
         const entryPromises = entries.map(async (entry) => {
-          const title = entry.getElementsByTagName('title')[0]?.textContent || 'Sin título';
-          const videoId = entry.getElementsByTagName('yt:videoId')[0]?.textContent || '';
-          const date = entry.getElementsByTagName('published')[0]?.textContent || new Date().toISOString();
-          
-          const mediaGroup = entry.getElementsByTagName('media:group')[0];
-          const desc = mediaGroup?.getElementsByTagName('media:description')[0]?.textContent || '';
-          const thumbnail = mediaGroup?.getElementsByTagName('media:thumbnail')[0]?.getAttribute('url') || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+          const videoId = entry.videoId;
+          const title = entry.title || 'Sin título';
+          const date = entry.date || new Date().toISOString();
+          const desc = entry.description || '';
+          const thumbnail = entry.thumbnail || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
 
           if (videoId) {
             if (library.some(libVid => libVid.id === videoId) || discarded.includes(videoId)) {
               return;
             }
-            const textToAnalyze = (title + " " + desc).toLowerCase();
+            const textToAnalyze = `${title} ${desc}`.toLowerCase();
             const durationSeconds = await getVideoDuration(videoId);
             
             if (durationSeconds !== null && (durationSeconds / 60) < minDuration) {
@@ -1565,40 +1776,283 @@ function renderVideos() {
 
 function extractPlaylistId(url) {
   if (!url) return null;
-  const match = url.match(/[?&]list=([^#&?]+)/);
-  return (match && match[1]) ? match[1] : null;
+  const trimmed = url.trim();
+  try {
+    const normalized = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+    if (normalized.includes('youtube.com') || normalized.includes('youtu.be')) {
+      const parsed = new URL(normalized);
+      const listParam = parsed.searchParams.get('list');
+      if (listParam) return listParam.trim();
+    }
+  } catch (e) {
+    // Fallback a regex si no es URL completa
+  }
+  const match = trimmed.match(/[?&#]list=([^#&?\s]+)/i);
+  if (match && match[1]) return match[1].trim();
+  if (/^(PL|UU|FL|OLAK5uy_|RD|LL|WL)[a-zA-Z0-9_-]*$/.test(trimmed)) {
+    return trimmed;
+  }
+  return null;
 }
 
 function extractVideoId(url) {
   if (!url) return null;
-  const regExp = /^.*(youtu.be\/|v\/|u\/\w\/|embed\/|watch\?v=|\&v=|shorts\/)([^#\&\?]*).*/;
-  const match = url.match(regExp);
-  return (match && match[2].length === 11) ? match[2] : null;
+  const trimmed = url.trim();
+  try {
+    const normalized = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+    if (normalized.includes('youtube.com') || normalized.includes('youtu.be')) {
+      const parsed = new URL(normalized);
+      const vParam = parsed.searchParams.get('v');
+      if (vParam && /^[a-zA-Z0-9_-]{11}$/.test(vParam)) return vParam;
+      if (parsed.hostname.includes('youtu.be')) {
+        const candidate = parsed.pathname.split('/').filter(Boolean)[0];
+        if (candidate && /^[a-zA-Z0-9_-]{11}$/.test(candidate)) return candidate;
+      }
+      const pathMatch = parsed.pathname.match(/\/(?:shorts|embed|live|v)\/([a-zA-Z0-9_-]{11})/);
+      if (pathMatch) return pathMatch[1];
+    }
+  } catch (e) {
+    // Fallback a regex si no es URL completa
+  }
+  const regExp = /(?:youtu\.be\/|\/v\/|\/u\/\w\/|\/embed\/|\/shorts\/|\/live\/|[?&]v=)([a-zA-Z0-9_-]{11})/;
+  const match = trimmed.match(regExp);
+  if (match && match[1]) return match[1];
+  if (/^[a-zA-Z0-9_-]{11}$/.test(trimmed)) return trimmed;
+  return null;
+}
+
+function isUnsupportedSystemPlaylist(playlistId) {
+  if (!playlistId) return false;
+  const upper = playlistId.toUpperCase();
+  return upper === 'WL' || upper === 'LL' || upper === 'LM' || upper.startsWith('RD');
+}
+
+function buildLibraryVideo({
+  id,
+  title,
+  thumbnail,
+  channelName = 'Manual',
+  priority = 99,
+  date = new Date().toISOString(),
+  durationSeconds = null,
+  description = ''
+}) {
+  const safeTitle = (title || '').trim() || `Video Guardado (${id})`;
+  const textToAnalyze = `${safeTitle} ${description || ''}`.toLowerCase();
+  const detectedTypes = classifyTextMultiple(textToAnalyze, CATEGORIES);
+  const detectedLevel = classifyText(textToAnalyze, LEVELS);
+
+  return {
+    id,
+    title: safeTitle,
+    thumbnail: thumbnail || `https://i.ytimg.com/vi/${id}/hqdefault.jpg`,
+    channelName: (channelName || 'Manual').trim(),
+    priority,
+    date,
+    level: detectedLevel && detectedLevel !== 'unknown' ? detectedLevel : 'basic',
+    durationSeconds: durationSeconds ?? null,
+    types: detectedTypes,
+    category: detectedTypes[0] || 'unknown',
+    favorite: false,
+    customTags: []
+  };
+}
+
+function parseDurationText(durationText) {
+  if (!durationText || typeof durationText !== 'string') return null;
+  const clean = durationText.trim();
+  if (!/^\d{1,3}(:\d{2}){1,2}$/.test(clean)) return null;
+  const parts = clean.split(':').map(Number);
+  return parts.reduce((total, part) => (total * 60) + part, 0);
+}
+
+function extractJsonObjectAfter(source, marker) {
+  const markerIdx = source.indexOf(marker);
+  if (markerIdx === -1) return null;
+  const startIdx = source.indexOf('{', markerIdx + marker.length);
+  if (startIdx === -1) return null;
+
+  let depth = 0;
+  let inString = false;
+  let escapeNext = false;
+
+  for (let i = startIdx; i < source.length; i++) {
+    const ch = source[i];
+    if (escapeNext) {
+      escapeNext = false;
+      continue;
+    }
+    if (ch === '\\' && inString) {
+      escapeNext = true;
+      continue;
+    }
+    if (ch === '"') {
+      inString = !inString;
+      continue;
+    }
+    if (inString) continue;
+    if (ch === '{') {
+      depth++;
+    } else if (ch === '}') {
+      depth--;
+      if (depth === 0) {
+        return JSON.parse(source.slice(startIdx, i + 1));
+      }
+    }
+  }
+  return null;
+}
+
+function extractChannelFromLockup(vm, fallbackOwner) {
+  const rows = vm?.metadata?.lockupMetadataViewModel?.metadata?.contentMetadataViewModel?.metadataRows || [];
+  for (const row of rows) {
+    for (const part of (row.metadataParts || [])) {
+      const hasChannelEndpoint = part?.text?.commandRuns?.some(
+        run => run?.onTap?.innertubeCommand?.browseEndpoint
+      );
+      if (hasChannelEndpoint && part?.text?.content) {
+        return part.text.content.trim();
+      }
+    }
+  }
+  const a11yLabel = vm?.metadata?.lockupMetadataViewModel?.image?.decoratedAvatarViewModel?.a11yLabel || '';
+  if (a11yLabel) {
+    const enMatch = a11yLabel.match(/^Go to channel\s+(.+)$/i);
+    if (enMatch && enMatch[1]) return enMatch[1].trim();
+  }
+  return fallbackOwner || 'Playlist';
+}
+
+function parsePlaylistHtml(html, playlistId) {
+  const data =
+    extractJsonObjectAfter(html, 'var ytInitialData =') ||
+    extractJsonObjectAfter(html, 'window["ytInitialData"] =');
+
+  if (!data) {
+    throw new Error('No se encontró información de la playlist en la página de YouTube.');
+  }
+
+  const alertTexts = (data.alerts || [])
+    .map(a => a?.alertRenderer?.text?.simpleText || a?.alertRenderer?.text?.runs?.map(r => r.text).join('') || '')
+    .filter(Boolean);
+
+  const header = data?.header?.playlistHeaderRenderer;
+  const playlistTitle =
+    header?.title?.simpleText ||
+    header?.title?.runs?.map(r => r.text).join('') ||
+    data?.metadata?.playlistMetadataRenderer?.title ||
+    'Playlist de YouTube';
+  const playlistOwner = header?.ownerText?.runs?.map(r => r.text).join('').trim() || '';
+
+  const numVideosRaw = header?.numVideosText?.runs?.map(r => r.text).join('') || '';
+  const numMatch = numVideosRaw.replace(/[,\s.]/g, '').match(/(\d+)/);
+  const declaredTotalCount = numMatch ? parseInt(numMatch[1], 10) : null;
+
+  const entries = [];
+  const seenIds = new Set();
+
+  function walk(node) {
+    if (!node || typeof node !== 'object') return;
+
+    if (node.lockupViewModel) {
+      const vm = node.lockupViewModel;
+      const videoId = vm.contentId;
+      if (videoId && /^[a-zA-Z0-9_-]{11}$/.test(videoId) && !seenIds.has(videoId)) {
+        seenIds.add(videoId);
+        const title = vm.metadata?.lockupMetadataViewModel?.title?.content?.trim() || `Video (${videoId})`;
+        const overlays = vm.contentImage?.thumbnailViewModel?.overlays || [];
+        let durationText = '';
+        for (const ov of overlays) {
+          const badge = ov?.thumbnailBottomOverlayViewModel?.badges?.[0]?.thumbnailBadgeViewModel?.text;
+          if (badge) {
+            durationText = badge;
+            break;
+          }
+        }
+        entries.push({
+          videoId,
+          title,
+          channelName: extractChannelFromLockup(vm, playlistOwner || playlistTitle),
+          durationSeconds: parseDurationText(durationText),
+          thumbnail: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+          date: null
+        });
+      }
+      return;
+    }
+
+    if (node.playlistVideoRenderer) {
+      const pvr = node.playlistVideoRenderer;
+      const videoId = pvr.videoId;
+      if (videoId && /^[a-zA-Z0-9_-]{11}$/.test(videoId) && !seenIds.has(videoId)) {
+        seenIds.add(videoId);
+        const title =
+          pvr.title?.runs?.map(r => r.text).join('').trim() ||
+          pvr.title?.simpleText?.trim() ||
+          `Video (${videoId})`;
+        const channelName = pvr.shortBylineText?.runs?.[0]?.text?.trim() || playlistOwner || playlistTitle || 'Playlist';
+        const durationSeconds = pvr.lengthSeconds
+          ? parseInt(pvr.lengthSeconds, 10)
+          : parseDurationText(pvr.lengthText?.simpleText);
+        entries.push({
+          videoId,
+          title,
+          channelName,
+          durationSeconds: isNaN(durationSeconds) ? null : durationSeconds,
+          thumbnail: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+          date: null
+        });
+      }
+      return;
+    }
+
+    if (Array.isArray(node)) {
+      node.forEach(walk);
+    } else {
+      Object.values(node).forEach(walk);
+    }
+  }
+
+  walk(data.contents);
+
+  return {
+    playlistId,
+    title: playlistTitle,
+    declaredTotalCount,
+    alertMessage: alertTexts[0] || '',
+    entries
+  };
 }
 
 async function addVideoByUrl() {
   const urlInput = document.getElementById('videoUrlInput');
   const addBtn = document.getElementById('addVideoUrlBtn');
+  if (addBtn.disabled) return;
   const url = urlInput.value.trim();
   if (!url) return;
 
   const playlistId = extractPlaylistId(url);
-  // Si es una URL dedicada de playlist (playlist?list=...) o solo tiene list=...
-  if (playlistId && (url.includes('playlist?list=') || !url.includes('watch?v='))) {
-    await addPlaylistByUrl(playlistId, addBtn);
-    urlInput.value = '';
-    return;
-  }
-
   const videoId = extractVideoId(url);
-  if (videoId) {
-    await addVideoFromUrl(url, addBtn);
-    urlInput.value = '';
-    return;
-  }
 
   if (playlistId) {
+    if (isUnsupportedSystemPlaylist(playlistId)) {
+      if (videoId) {
+        await addVideoFromUrl(url, addBtn);
+        urlInput.value = '';
+        return;
+      }
+      alert('Las listas automáticas de YouTube (Mix/Radio "RD...") o listas privadas ("WL" / "LL") no pueden importarse directamente. Usa una URL de playlist pública ("PL...") o de un video individual.');
+      return;
+    }
+
+    // Priorizar siempre importar la playlist completa directamente (incluso en URLs watch?v=...&list=...)
     await addPlaylistByUrl(playlistId, addBtn);
+    urlInput.value = '';
+    return;
+  }
+
+  if (videoId) {
+    await addVideoFromUrl(url, addBtn);
     urlInput.value = '';
     return;
   }
@@ -1609,69 +2063,136 @@ async function addVideoByUrl() {
 async function addPlaylistByUrl(playlistId, addBtn) {
   addBtn.disabled = true;
   addBtn.textContent = 'Importando Playlist...';
+
   try {
-    const rssUrl = `https://www.youtube.com/feeds/videos.xml?playlist_id=${playlistId}`;
-    const response = await fetchProxy(rssUrl);
-    if (!response.ok) {
-      throw new Error('No se pudo acceder a la lista de reproducción. Verifica que sea pública.');
+    const htmlUrl = `https://www.youtube.com/playlist?list=${encodeURIComponent(playlistId)}&hl=en`;
+    const rssUrl = `https://www.youtube.com/feeds/videos.xml?playlist_id=${encodeURIComponent(playlistId)}`;
+
+    // Cargar HTML (hasta 100 videos + duraciones) y RSS (fechas y títulos originales de los primeros 15) en paralelo
+    const [htmlSettled, rssSettled] = await Promise.allSettled([
+      (async () => {
+        const res = await fetchProxy(htmlUrl, { timeout: 10000, bustCache: true });
+        if (!res.ok) {
+          const err = new Error(`Estado HTTP ${res.status}`);
+          err.status = res.status;
+          throw err;
+        }
+        return parsePlaylistHtml(await res.text(), playlistId);
+      })(),
+      fetchFeedEntries(rssUrl, { timeout: 8000, bustCache: true })
+    ]);
+
+    const htmlResult = htmlSettled.status === 'fulfilled' ? htmlSettled.value : null;
+    const rssResult = rssSettled.status === 'fulfilled' ? rssSettled.value : null;
+
+    if (!htmlResult && !rssResult) {
+      const status404 =
+        htmlSettled.reason?.status === 404 || rssSettled.reason?.status === 404;
+      throw new Error(
+        status404
+          ? 'No se pudo acceder a la lista de reproducción (404). Verifica que exista y que sea pública o no listada.'
+          : 'No se pudo acceder a la lista de reproducción. Verifica tu conexión o que la lista sea pública.'
+      );
     }
-    const text = await response.text();
-    const parser = new DOMParser();
-    const xmlDoc = parser.parseFromString(text, "text/xml");
-    
-    const playlistTitle = xmlDoc.getElementsByTagName('title')[0]?.textContent || 'Playlist de YouTube';
-    const entries = Array.from(xmlDoc.getElementsByTagName('entry'));
-    
-    if (entries.length === 0) {
-      alert('No se encontraron videos en esta lista de reproducción o la lista no es pública.');
+
+    // Consolidar entradas deduplicadas conservando el orden de la playlist
+    const mergedMap = new Map();
+    const fallbackTitle = htmlResult?.title || rssResult?.title || 'Playlist de YouTube';
+
+    if (htmlResult && htmlResult.entries.length > 0) {
+      htmlResult.entries.forEach(item => {
+        mergedMap.set(item.videoId, { ...item });
+      });
+    }
+
+    if (rssResult && rssResult.entries.length > 0) {
+      rssResult.entries.forEach(rssItem => {
+        if (mergedMap.has(rssItem.videoId)) {
+          const existing = mergedMap.get(rssItem.videoId);
+          mergedMap.set(rssItem.videoId, {
+            ...existing,
+            title: rssItem.title || existing.title,
+            channelName: rssItem.author || existing.channelName,
+            date: rssItem.date || existing.date,
+            thumbnail: rssItem.thumbnail || existing.thumbnail,
+            description: rssItem.description || ''
+          });
+        } else {
+          mergedMap.set(rssItem.videoId, {
+            videoId: rssItem.videoId,
+            title: rssItem.title || `Video (${rssItem.videoId})`,
+            channelName: rssItem.author || fallbackTitle || 'Playlist',
+            durationSeconds: null,
+            thumbnail: rssItem.thumbnail || `https://i.ytimg.com/vi/${rssItem.videoId}/hqdefault.jpg`,
+            date: rssItem.date || new Date().toISOString(),
+            description: rssItem.description || ''
+          });
+        }
+      });
+    }
+
+    const mergedEntries = Array.from(mergedMap.values());
+
+    if (mergedEntries.length === 0) {
+      const reason = htmlResult?.alertMessage
+        ? `YouTube indicó: "${htmlResult.alertMessage}".`
+        : 'No se encontraron videos en esta lista de reproducción o la lista es privada.';
+      alert(reason);
       return;
     }
 
-    let addedCount = 0;
+    const existingIds = new Set(library.map(v => v.id));
+    const videosToAdd = [];
     let existingCount = 0;
 
-    entries.forEach(entry => {
-      const videoId = entry.getElementsByTagName('yt:videoId')[0]?.textContent || '';
-      if (!videoId) return;
-
-      if (library.some(v => v.id === videoId)) {
+    mergedEntries.forEach((entry, index) => {
+      if (existingIds.has(entry.videoId)) {
         existingCount++;
         return;
       }
+      existingIds.add(entry.videoId);
 
-      const title = entry.getElementsByTagName('title')[0]?.textContent || `Video (${videoId})`;
-      const mediaGroup = entry.getElementsByTagName('media:group')[0];
-      const thumbnail = mediaGroup?.getElementsByTagName('media:thumbnail')[0]?.getAttribute('url') || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
-      const author = entry.getElementsByTagName('author')[0]?.getElementsByTagName('name')[0]?.textContent || playlistTitle;
-      const date = entry.getElementsByTagName('published')[0]?.textContent || new Date().toISOString();
-
-      const newVideo = {
-        id: videoId,
-        title: title,
-        thumbnail: thumbnail,
-        channelName: author || 'Playlist',
+      // Si no viene fecha desde RSS, conservar un orden determinístico basado en su posición
+      const fallbackDate = new Date(Date.now() - index * 1000).toISOString();
+      videosToAdd.push(buildLibraryVideo({
+        id: entry.videoId,
+        title: entry.title,
+        thumbnail: entry.thumbnail,
+        channelName: entry.channelName || fallbackTitle || 'Playlist',
         priority: 99,
-        date: date,
-        level: 'basic',
-        durationSeconds: null,
-        types: ['unknown'],
-        category: 'unknown',
-        favorite: false,
-        customTags: []
-      };
-
-      library.push(newVideo);
-      addedCount++;
+        date: entry.date || fallbackDate,
+        durationSeconds: entry.durationSeconds,
+        description: entry.description || ''
+      }));
     });
 
-    if (addedCount > 0) {
-      storage.set({ library }, () => {
-        updateChannelFilterOptions();
-        renderVideos();
-        alert(`¡Lista de reproducción importada con éxito!\nSe agregaron ${addedCount} videos nuevos a tu biblioteca.${existingCount > 0 ? ` (${existingCount} ya existían).` : ''}`);
-      });
+    const totalDeclared = htmlResult?.declaredTotalCount;
+    const truncationNotice =
+      totalDeclared && totalDeclared > mergedEntries.length
+        ? `\n\nNota: La lista tiene ${totalDeclared} videos en YouTube; sin API Key se analizaron los primeros ${mergedEntries.length}.`
+        : '';
+
+    if (videosToAdd.length > 0) {
+      const updatedLibrary = [...library, ...videosToAdd];
+      const saveResult = await storage.set({ library: updatedLibrary });
+      if (!saveResult?.ok) {
+        alert('No se pudieron guardar los videos en la base de datos. Revisa tu conexión o sesión e inténtalo de nuevo.');
+        return;
+      }
+      library = updatedLibrary;
+      updateChannelFilterOptions();
+      renderVideos();
+      alert(
+        `¡Lista de reproducción "${fallbackTitle}" importada con éxito!\n` +
+        `Se agregaron ${videosToAdd.length} videos nuevos a tu biblioteca.` +
+        `${existingCount > 0 ? ` (${existingCount} ya existían).` : ''}` +
+        truncationNotice
+      );
     } else {
-      alert(`Todos los videos (${existingCount}) de esta lista de reproducción ya estaban en tu biblioteca.`);
+      alert(
+        `Todos los videos encontrados (${existingCount}) de la lista "${fallbackTitle}" ya estaban en tu biblioteca.` +
+        truncationNotice
+      );
     }
   } catch (error) {
     console.error('Error al importar playlist:', error);
@@ -1680,6 +2201,25 @@ async function addPlaylistByUrl(playlistId, addBtn) {
     addBtn.disabled = false;
     addBtn.textContent = 'Añadir a Biblioteca';
   }
+}
+
+async function fetchVideoOEmbedMetadata(videoId) {
+  try {
+    const oembedUrl = `https://noembed.com/embed?url=${encodeURIComponent(`https://www.youtube.com/watch?v=${videoId}`)}`;
+    const res = await fetchWithTimeout(oembedUrl, { cache: 'no-store' }, 4000);
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (data && !data.error && data.title) {
+      return {
+        title: data.title.trim(),
+        authorName: data.author_name ? data.author_name.trim() : 'Manual',
+        thumbnail: data.thumbnail_url || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`
+      };
+    }
+  } catch (e) {
+    // Fallback silencioso al título por defecto
+  }
+  return null;
 }
 
 async function addVideoFromUrl(url, addBtn) {
@@ -1695,28 +2235,39 @@ async function addVideoFromUrl(url, addBtn) {
   }
 
   addBtn.disabled = true;
-  const newVideo = {
-    id: videoId,
-    title: `Video Guardado (${videoId})`,
-    thumbnail: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
-    channelName: 'Manual',
-    priority: 99,
-    date: new Date().toISOString(),
-    level: 'basic',
-    durationSeconds: null,
-    types: ['unknown'],
-    category: 'unknown',
-    favorite: false,
-    customTags: []
-  };
+  addBtn.textContent = 'Añadiendo...';
 
-  library.push(newVideo);
-  storage.set({ library }, () => {
-    const alertEl = document.getElementById('activeTabAlert');
-    if (alertEl) alertEl.style.display = 'none';
+  try {
+    const [metaResult, durationResult] = await Promise.allSettled([
+      fetchVideoOEmbedMetadata(videoId),
+      getVideoDuration(videoId)
+    ]);
+
+    const meta = metaResult.status === 'fulfilled' ? metaResult.value : null;
+    const durationSeconds = durationResult.status === 'fulfilled' ? durationResult.value : null;
+
+    const newVideo = buildLibraryVideo({
+      id: videoId,
+      title: meta?.title || `Video Guardado (${videoId})`,
+      thumbnail: meta?.thumbnail || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+      channelName: meta?.authorName || 'Manual',
+      priority: 99,
+      date: new Date().toISOString(),
+      durationSeconds
+    });
+
+    const updatedLibrary = [...library, newVideo];
+    const saveResult = await storage.set({ library: updatedLibrary });
+    if (!saveResult?.ok) {
+      alert('No se pudo guardar el video en la base de datos. Revisa tu conexión o sesión e inténtalo de nuevo.');
+      return;
+    }
+
+    library = updatedLibrary;
     updateChannelFilterOptions();
     renderVideos();
+  } finally {
     addBtn.disabled = false;
     addBtn.textContent = 'Añadir a Biblioteca';
-  });
+  }
 }

@@ -1,0 +1,8 @@
+# Respaldos locales de biblioteca (evitar subir datos personales)
+youtube_fitness*.json
+
+# Archivos del sistema y editores
+.DS_Store
+Thumbs.db
+desktop.ini
+*.log
