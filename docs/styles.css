@@ -1043,6 +1043,135 @@ select.badge {
   box-shadow: none;
 }
 
+/* Feed Batch Bar & Multi-Select Cards */
+.feed-batch-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 12px 16px;
+  margin-bottom: 16px;
+  background-color: var(--card-bg);
+  border: 1px solid var(--card-border);
+  border-radius: 10px;
+  position: sticky;
+  top: 10px;
+  z-index: 50;
+  backdrop-filter: blur(10px);
+}
+
+.feed-batch-info,
+.feed-batch-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.batch-count-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-title);
+  margin-right: 4px;
+}
+
+.batch-btn-compact {
+  padding: 6px 12px !important;
+  font-size: 12px !important;
+}
+
+.batch-btn-save {
+  padding: 7px 14px;
+  font-size: 12px;
+  font-weight: 600;
+  border-radius: 8px;
+}
+
+.feed-batch-bar button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  transform: none !important;
+  box-shadow: none !important;
+}
+
+.video-select-label {
+  display: inline-flex;
+  align-items: center;
+  cursor: pointer;
+  padding: 2px;
+  flex-shrink: 0;
+  align-self: flex-start;
+}
+
+.feed-select-checkbox {
+  width: 17px;
+  height: 17px;
+  margin: 0;
+  padding: 0;
+  cursor: pointer;
+  accent-color: var(--primary-color);
+}
+
+.video-item.is-selected {
+  border-color: var(--primary-color);
+  box-shadow: 0 0 0 1px var(--primary-glow);
+}
+
+/* Scroll Sentinel */
+.scroll-sentinel {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  padding: 20px 0 8px;
+}
+
+/* Library Maintenance Card */
+.maintenance-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 16px;
+}
+
+@media (min-width: 768px) {
+  .maintenance-grid {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+
+.maintenance-box {
+  background-color: var(--list-item-bg);
+  border: 1px solid var(--list-item-border);
+  border-radius: 10px;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.maintenance-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-title);
+}
+
+.maintenance-desc {
+  font-size: 12px;
+  color: #8b949e;
+  margin: 0;
+  line-height: 1.45;
+}
+
+.maintenance-status {
+  font-size: 12px;
+  color: var(--text-color);
+  background-color: var(--badge-bg);
+  border: 1px solid var(--badge-border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  line-height: 1.4;
+}
+
 /* Button groups */
 .button-group {
   display: flex;

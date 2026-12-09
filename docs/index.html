@@ -137,8 +137,26 @@
           </div>
         </div>
 
+        <!-- Feed Batch Selection Bar -->
+        <div id="feedBatchBar" class="feed-batch-bar" style="display: none;">
+          <div class="feed-batch-info">
+            <span id="feedSelectedCount" class="batch-count-label">0 seleccionados</span>
+            <button type="button" id="selectAllVisibleFeedBtn" class="btn-secondary batch-btn-compact">Seleccionar visibles</button>
+            <button type="button" id="clearFeedSelectionBtn" class="btn-secondary batch-btn-compact" disabled>Limpiar</button>
+          </div>
+          <div class="feed-batch-actions">
+            <button type="button" id="batchDiscardFeedBtn" class="btn-discard batch-btn-compact" disabled>Ocultar seleccionados (0)</button>
+            <button type="button" id="batchSaveFeedBtn" class="batch-btn-save" disabled>Guardar seleccionados (0)</button>
+          </div>
+        </div>
+
         <div id="videoList" class="video-list">
           <div class="loading-placeholder">Cargando videos...</div>
+        </div>
+
+        <!-- Infinite Scroll Sentinel & Fallback Button -->
+        <div id="scrollSentinel" class="scroll-sentinel" style="display: none;">
+          <button type="button" id="loadMoreBtn" class="btn-secondary">Cargar más videos</button>
         </div>
       </section>
 
@@ -247,6 +265,34 @@
               <button id="exportBtn" class="btn-secondary">Exportar JSON</button>
               <button id="importBtn" class="btn-secondary">Importar JSON</button>
               <input type="file" id="importFile" accept=".json" style="display: none;">
+            </div>
+          </div>
+
+          <!-- Library Maintenance Card -->
+          <div class="card" style="grid-column: span 2;">
+            <h3>Mantenimiento de Biblioteca</h3>
+            <p class="card-subtitle">Herramientas para completar duraciones faltantes y limpiar videos que ya no estén disponibles en YouTube.</p>
+
+            <div class="maintenance-grid">
+              <div class="maintenance-box">
+                <div class="maintenance-title">⏱️ Duraciones faltantes</div>
+                <p id="missingDurationsSummary" class="maintenance-desc">Calculando videos sin duración registrada...</p>
+                <div class="button-group">
+                  <button type="button" id="fillDurationsBtn">Actualizar duraciones</button>
+                  <button type="button" id="cancelMaintenanceBtn" class="btn-secondary" style="display: none;">Cancelar</button>
+                </div>
+                <div id="durationMaintenanceStatus" class="maintenance-status" style="display: none;"></div>
+              </div>
+
+              <div class="maintenance-box">
+                <div class="maintenance-title">🧹 Videos no disponibles</div>
+                <p class="maintenance-desc">Identifica videos eliminados o privados en YouTube y solicita confirmación antes de borrarlos.</p>
+                <div class="button-group">
+                  <button type="button" id="checkUnavailableBtn" class="btn-secondary">Verificar disponibilidad</button>
+                  <button type="button" id="deleteUnavailableBtn" class="btn-remove" style="display: none;">Eliminar (0) no disponibles</button>
+                </div>
+                <div id="unavailableMaintenanceStatus" class="maintenance-status" style="display: none;"></div>
+              </div>
             </div>
           </div>
 

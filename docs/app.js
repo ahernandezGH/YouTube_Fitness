@@ -177,6 +177,14 @@ let selectedExcludeTags = [];
 let presetFilters = [];
 let activePresetFilterId = '';
 
+// Paginación incremental y selección en lote (Feed / Biblioteca)
+const RENDER_PAGE_SIZE = 24;
+let currentRenderItems = [];
+let renderedCount = 0;
+let selectedFeedIds = new Set();
+let lastCheckedFeedId = null;
+let scrollObserver = null;
+
 // Helpers de red resilientes (Timeout + Concurrencia + Cascada de Proxies CORS)
 const DURATION_CACHE_KEY = 'yt_fitness_duration_cache';
 const MAX_DURATION_CACHE_ENTRIES = 2000;
@@ -466,6 +474,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   configTabBtn.addEventListener('click', () => {
     switchTab(configTabBtn, configSection);
+    updateMissingDurationsSummary();
   });
 
   function switchTab(activeBtn, activePane) {
@@ -475,6 +484,50 @@ document.addEventListener('DOMContentLoaded', () => {
     activeBtn.classList.add('active');
     activePane.classList.add('active');
     updateChannelFilterOptions();
+  }
+
+  // Feed Batch Selection & Scroll Controls
+  const selectAllVisibleFeedBtn = document.getElementById('selectAllVisibleFeedBtn');
+  if (selectAllVisibleFeedBtn) {
+    selectAllVisibleFeedBtn.addEventListener('click', selectAllVisibleFeedVideos);
+  }
+  const clearFeedSelectionBtn = document.getElementById('clearFeedSelectionBtn');
+  if (clearFeedSelectionBtn) {
+    clearFeedSelectionBtn.addEventListener('click', clearFeedSelection);
+  }
+  const batchSaveFeedBtn = document.getElementById('batchSaveFeedBtn');
+  if (batchSaveFeedBtn) {
+    batchSaveFeedBtn.addEventListener('click', saveSelectedFeedVideos);
+  }
+  const batchDiscardFeedBtn = document.getElementById('batchDiscardFeedBtn');
+  if (batchDiscardFeedBtn) {
+    batchDiscardFeedBtn.addEventListener('click', discardSelectedFeedVideos);
+  }
+  const loadMoreBtn = document.getElementById('loadMoreBtn');
+  if (loadMoreBtn) {
+    loadMoreBtn.addEventListener('click', renderNextVideoBatch);
+  }
+  setupScrollObserver();
+
+  // Library Maintenance Controls
+  const fillDurationsBtn = document.getElementById('fillDurationsBtn');
+  if (fillDurationsBtn) {
+    fillDurationsBtn.addEventListener('click', updateMissingLibraryDurations);
+  }
+  const cancelMaintenanceBtn = document.getElementById('cancelMaintenanceBtn');
+  if (cancelMaintenanceBtn) {
+    cancelMaintenanceBtn.addEventListener('click', () => {
+      maintenanceCancelled = true;
+      cancelMaintenanceBtn.disabled = true;
+    });
+  }
+  const checkUnavailableBtn = document.getElementById('checkUnavailableBtn');
+  if (checkUnavailableBtn) {
+    checkUnavailableBtn.addEventListener('click', scanUnavailableLibraryVideos);
+  }
+  const deleteUnavailableBtn = document.getElementById('deleteUnavailableBtn');
+  if (deleteUnavailableBtn) {
+    deleteUnavailableBtn.addEventListener('click', deletePendingUnavailableVideos);
   }
 
   // Load configuration & videos
@@ -704,7 +757,14 @@ document.addEventListener('DOMContentLoaded', () => {
   const videoListEl = document.getElementById('videoList');
   videoListEl.addEventListener('click', (e) => {
     const target = e.target;
-    
+
+    // Feed Multi-select Checkbox
+    if (target.classList.contains('feed-select-checkbox')) {
+      e.stopPropagation();
+      handleFeedCheckboxClick(target, e.shiftKey);
+      return;
+    }
+
     // Video Tag Remove Button
     if (target.classList.contains('video-tag-remove')) {
       e.preventDefault();
@@ -751,7 +811,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // Clicking Card opens Video
     const videoItem = target.closest('.video-item');
     if (videoItem) {
-      if (target.closest('select') || target.closest('button')) {
+      if (target.closest('select') || target.closest('button') || target.closest('input') || target.closest('label')) {
         return;
       }
       const id = videoItem.getAttribute('data-id');
@@ -806,7 +866,8 @@ function initLoad() {
     updatePresetFilterSelect();
     updateCustomTagFilters();
     updateChannelFilterOptions();
-    loadVideos();
+    updateMissingDurationsSummary();
+    loadVideos(true, data);
   });
 }
 
@@ -1603,14 +1664,18 @@ function finalizeFeedResults(collectedVideos, failedChannels, partialChannels) {
   renderVideos();
 }
 
-async function loadVideos(forceRefresh = true) {
+async function loadVideos(forceRefresh = true, preloadedData = null) {
   const myToken = ++activeFeedLoadToken;
   durationFetchFailed = false;
+  selectedFeedIds.clear();
+  lastCheckedFeedId = null;
   const videoListEl = document.getElementById('videoList');
   videoListEl.innerHTML = '<div class="loading-placeholder">Cargando videos de YouTube...</div>';
   renderFeedWarnings([], []);
+  updateFeedBatchBar();
+  updateScrollSentinel();
 
-  const data = await new Promise((resolve) => {
+  const data = preloadedData || await new Promise((resolve) => {
     storage.get(['channels', 'minDuration', 'sliceCount', 'offsetCount', 'discarded', 'library'], resolve);
   });
   if (myToken !== activeFeedLoadToken) return;
@@ -1757,17 +1822,9 @@ function classifyTextMultiple(text, dictionary) {
   return matched.length > 0 ? matched : ['unknown'];
 }
 
-function saveToLibrary(videoId) {
-  if (library.some(v => v.id === videoId)) {
-    allVideos = allVideos.filter(v => v.id !== videoId);
-    renderVideos();
-    return;
-  }
-  const video = allVideos.find(v => v.id === videoId);
-  if (!video) return;
+function buildLibraryVideoFromFeed(video) {
   const defaultCategory = video.types && video.types.length > 0 ? video.types[0] : 'unknown';
-  
-  const libVideo = {
+  return {
     id: video.id,
     title: video.title,
     thumbnail: video.thumbnail,
@@ -1781,294 +1838,620 @@ function saveToLibrary(videoId) {
     favorite: false,
     customTags: []
   };
-
-  library.push(libVideo);
-  storage.set({ library }, () => {
-    allVideos = allVideos.filter(v => v.id !== videoId);
-    renderVideos();
-  });
 }
 
-function removeFromLibrary(videoId) {
-  library = library.filter(v => v.id !== videoId);
-  storage.set({ library }, () => {
-    loadVideos();
-  });
+function getCurrentFilterCriteria() {
+  return {
+    typeFilter: (document.getElementById('typeFilter')?.value || 'all').trim(),
+    levelFilter: (document.getElementById('levelFilter')?.value || 'all').trim(),
+    channelFilter: (document.getElementById('channelFilter')?.value || 'all').trim()
+  };
 }
 
-function discardVideo(videoId) {
-  discarded.push(videoId);
-  storage.set({ discarded }, () => {
-    allVideos = allVideos.filter(v => v.id !== videoId);
-    renderVideos();
+function matchesFeedFilters(v, criteria = getCurrentFilterCriteria()) {
+  const matchType = criteria.typeFilter === 'all' || (Array.isArray(v.types) && v.types.some(t => (t || '').toLowerCase().trim() === criteria.typeFilter.toLowerCase()));
+  const matchLevel = criteria.levelFilter === 'all' || (v.level || '').toLowerCase().trim() === criteria.levelFilter.toLowerCase();
+  const matchChannel = criteria.channelFilter === 'all' || (v.channelName || '').toLowerCase().trim() === criteria.channelFilter.toLowerCase();
+  return matchType && matchLevel && matchChannel;
+}
+
+function matchesLibraryFilters(v, criteria = getCurrentFilterCriteria()) {
+  const videoCategory = v.category || (Array.isArray(v.types) && v.types.length > 0 ? v.types[0] : 'unknown');
+  const matchType = criteria.typeFilter === 'all' || (videoCategory || '').toLowerCase().trim() === criteria.typeFilter.toLowerCase();
+  const matchLevel = criteria.levelFilter === 'all' || (v.level || '').toLowerCase().trim() === criteria.levelFilter.toLowerCase();
+  const matchChannel = criteria.channelFilter === 'all' || (v.channelName || '').toLowerCase().trim() === criteria.channelFilter.toLowerCase();
+
+  const videoTags = Array.isArray(v.customTags) ? v.customTags : (v.customTag ? [v.customTag] : []);
+  const videoTagsLower = videoTags.map(t => (t || '').toString().toLowerCase().trim());
+
+  let matchIncludeTag = false;
+  if (selectedIncludeTags.length === 0) {
+    matchIncludeTag = true;
+  } else {
+    const matchNoTag = selectedIncludeTags.includes('none') && videoTags.length === 0;
+    const matchSpecificTag = selectedIncludeTags.some(t => t !== 'none' && videoTagsLower.includes(t.toLowerCase().trim()));
+    matchIncludeTag = matchNoTag || matchSpecificTag;
+  }
+
+  let matchExcludeTag = true;
+  if (selectedExcludeTags.length > 0) {
+    const excludeNoTag = selectedExcludeTags.includes('none') && videoTags.length === 0;
+    const excludeSpecificTag = selectedExcludeTags.some(t => t !== 'none' && videoTagsLower.includes(t.toLowerCase().trim()));
+    if (excludeNoTag || excludeSpecificTag) {
+      matchExcludeTag = false;
+    }
+  }
+
+  return matchType && matchLevel && matchChannel && matchIncludeTag && matchExcludeTag;
+}
+
+function findRenderedCard(videoId) {
+  const videoListEl = document.getElementById('videoList');
+  if (!videoListEl) return null;
+  return Array.from(videoListEl.children).find(
+    el => el.classList && el.classList.contains('video-item') && el.getAttribute('data-id') === videoId
+  ) || null;
+}
+
+function removeCardsFromDomAndList(idsSet) {
+  if (!idsSet || idsSet.size === 0) return;
+  const videoListEl = document.getElementById('videoList');
+  currentRenderItems = currentRenderItems.filter(item => !idsSet.has(item.id));
+
+  if (videoListEl) {
+    Array.from(videoListEl.children).forEach(el => {
+      if (el.classList && el.classList.contains('video-item') && idsSet.has(el.getAttribute('data-id'))) {
+        el.remove();
+      }
+    });
+    renderedCount = Array.from(videoListEl.children).filter(
+      el => el.classList && el.classList.contains('video-item')
+    ).length;
+
+    if (currentRenderItems.length === 0) {
+      videoListEl.innerHTML = activeTab === 'feed'
+        ? '<div class="loading-placeholder">No se encontraron videos con esos filtros en tu feed.</div>'
+        : '<div class="loading-placeholder">Tu biblioteca está vacía o no hay videos que coincidan con los filtros.</div>';
+    } else if (renderedCount < RENDER_PAGE_SIZE && renderedCount < currentRenderItems.length) {
+      renderNextVideoBatch();
+    }
+  }
+
+  updateScrollSentinel();
+  updateFeedBatchBar();
+}
+
+function updateFeedBatchBar() {
+  const batchBar = document.getElementById('feedBatchBar');
+  if (!batchBar) return;
+
+  if (activeTab !== 'feed' || currentRenderItems.length === 0) {
+    batchBar.style.display = 'none';
+    return;
+  }
+
+  const availableIds = new Set(allVideos.map(v => v.id));
+  for (const id of Array.from(selectedFeedIds)) {
+    if (!availableIds.has(id)) selectedFeedIds.delete(id);
+  }
+
+  batchBar.style.display = 'flex';
+  const count = selectedFeedIds.size;
+  const countLabel = document.getElementById('feedSelectedCount');
+  const clearBtn = document.getElementById('clearFeedSelectionBtn');
+  const saveBtn = document.getElementById('batchSaveFeedBtn');
+  const discardBtn = document.getElementById('batchDiscardFeedBtn');
+
+  if (countLabel) countLabel.textContent = `${count} seleccionados`;
+  if (clearBtn) clearBtn.disabled = count === 0;
+  if (saveBtn) {
+    saveBtn.disabled = count === 0;
+    saveBtn.textContent = `Guardar seleccionados (${count})`;
+  }
+  if (discardBtn) {
+    discardBtn.disabled = count === 0;
+    discardBtn.textContent = `Ocultar seleccionados (${count})`;
+  }
+}
+
+function setCardSelectionVisual(videoId, isSelected) {
+  const card = findRenderedCard(videoId);
+  if (!card) return;
+  card.classList.toggle('is-selected', isSelected);
+  const cb = card.querySelector('.feed-select-checkbox');
+  if (cb) cb.checked = isSelected;
+}
+
+function handleFeedCheckboxClick(checkboxEl, shiftKey) {
+  const videoId = checkboxEl.getAttribute('data-id');
+  const isChecked = checkboxEl.checked;
+  const renderedItems = currentRenderItems.slice(0, renderedCount);
+
+  if (shiftKey && lastCheckedFeedId && lastCheckedFeedId !== videoId) {
+    const startIdx = renderedItems.findIndex(v => v.id === lastCheckedFeedId);
+    const endIdx = renderedItems.findIndex(v => v.id === videoId);
+    if (startIdx !== -1 && endIdx !== -1) {
+      const [from, to] = startIdx < endIdx ? [startIdx, endIdx] : [endIdx, startIdx];
+      for (let i = from; i <= to; i++) {
+        const id = renderedItems[i].id;
+        if (isChecked) selectedFeedIds.add(id);
+        else selectedFeedIds.delete(id);
+        setCardSelectionVisual(id, isChecked);
+      }
+      lastCheckedFeedId = videoId;
+      updateFeedBatchBar();
+      return;
+    }
+  }
+
+  if (isChecked) selectedFeedIds.add(videoId);
+  else selectedFeedIds.delete(videoId);
+  setCardSelectionVisual(videoId, isChecked);
+  lastCheckedFeedId = videoId;
+  updateFeedBatchBar();
+}
+
+function selectAllVisibleFeedVideos() {
+  if (activeTab !== 'feed') return;
+  const visibleSlice = currentRenderItems.slice(0, renderedCount);
+  visibleSlice.forEach(v => {
+    selectedFeedIds.add(v.id);
+    setCardSelectionVisual(v.id, true);
   });
+  updateFeedBatchBar();
+}
+
+function clearFeedSelection() {
+  selectedFeedIds.clear();
+  lastCheckedFeedId = null;
+  const videoListEl = document.getElementById('videoList');
+  if (videoListEl) {
+    videoListEl.querySelectorAll('.video-item.is-selected').forEach(el => el.classList.remove('is-selected'));
+    videoListEl.querySelectorAll('.feed-select-checkbox:checked').forEach(cb => { cb.checked = false; });
+  }
+  updateFeedBatchBar();
+}
+
+async function saveSelectedFeedVideos() {
+  if (selectedFeedIds.size === 0) return;
+
+  const saveBtn = document.getElementById('batchSaveFeedBtn');
+  if (saveBtn) {
+    saveBtn.disabled = true;
+    saveBtn.textContent = 'Guardando...';
+  }
+
+  const existingIds = new Set(library.map(v => v.id));
+  const idsToSave = Array.from(selectedFeedIds);
+  const newLibItems = [];
+
+  idsToSave.forEach(id => {
+    if (existingIds.has(id)) return;
+    const feedVideo = allVideos.find(v => v.id === id);
+    if (feedVideo) {
+      existingIds.add(id);
+      newLibItems.push(buildLibraryVideoFromFeed(feedVideo));
+    }
+  });
+
+  if (newLibItems.length > 0) {
+    const updatedLibrary = [...library, ...newLibItems];
+    const saveResult = await storage.set({ library: updatedLibrary });
+    if (!saveResult?.ok) {
+      alert('No se pudieron guardar los videos seleccionados. Revisa tu conexión e inténtalo de nuevo.');
+      updateFeedBatchBar();
+      return;
+    }
+    library = updatedLibrary;
+  }
+
+  const processedSet = new Set(idsToSave);
+  allVideos = allVideos.filter(v => !processedSet.has(v.id));
+  processedSet.forEach(id => selectedFeedIds.delete(id));
+  lastCheckedFeedId = null;
+
+  updateChannelFilterOptions();
+  updateMissingDurationsSummary();
+  removeCardsFromDomAndList(processedSet);
+}
+
+async function discardSelectedFeedVideos() {
+  if (selectedFeedIds.size === 0) return;
+
+  const discardBtn = document.getElementById('batchDiscardFeedBtn');
+  if (discardBtn) {
+    discardBtn.disabled = true;
+    discardBtn.textContent = 'Ocultando...';
+  }
+
+  const discardedSet = new Set(discarded);
+  const idsToDiscard = Array.from(selectedFeedIds);
+  const updatedDiscarded = [...discarded];
+
+  idsToDiscard.forEach(id => {
+    if (!discardedSet.has(id)) {
+      discardedSet.add(id);
+      updatedDiscarded.push(id);
+    }
+  });
+
+  const saveResult = await storage.set({ discarded: updatedDiscarded });
+  if (!saveResult?.ok) {
+    alert('No se pudieron ocultar los videos seleccionados. Revisa tu conexión e inténtalo de nuevo.');
+    updateFeedBatchBar();
+    return;
+  }
+
+  discarded = updatedDiscarded;
+  const processedSet = new Set(idsToDiscard);
+  allVideos = allVideos.filter(v => !processedSet.has(v.id));
+  processedSet.forEach(id => selectedFeedIds.delete(id));
+  lastCheckedFeedId = null;
+
+  removeCardsFromDomAndList(processedSet);
+}
+
+async function saveToLibrary(videoId) {
+  if (library.some(v => v.id === videoId)) {
+    allVideos = allVideos.filter(v => v.id !== videoId);
+    selectedFeedIds.delete(videoId);
+    removeCardsFromDomAndList(new Set([videoId]));
+    return;
+  }
+  const video = allVideos.find(v => v.id === videoId);
+  if (!video) return;
+
+  const libVideo = buildLibraryVideoFromFeed(video);
+  const updatedLibrary = [...library, libVideo];
+  const saveResult = await storage.set({ library: updatedLibrary });
+  if (!saveResult?.ok) {
+    alert('No se pudo guardar el video. Revisa tu conexión e inténtalo de nuevo.');
+    return;
+  }
+
+  library = updatedLibrary;
+  allVideos = allVideos.filter(v => v.id !== videoId);
+  selectedFeedIds.delete(videoId);
+  updateChannelFilterOptions();
+  updateMissingDurationsSummary();
+  removeCardsFromDomAndList(new Set([videoId]));
+}
+
+async function removeFromLibrary(videoId) {
+  const updatedLibrary = library.filter(v => v.id !== videoId);
+  const saveResult = await storage.set({ library: updatedLibrary });
+  if (!saveResult?.ok) {
+    alert('No se pudo eliminar el video de la biblioteca. Revisa tu conexión e inténtalo de nuevo.');
+    return;
+  }
+  library = updatedLibrary;
+  updateChannelFilterOptions();
+  updateMissingDurationsSummary();
+  removeCardsFromDomAndList(new Set([videoId]));
+}
+
+async function discardVideo(videoId) {
+  const updatedDiscarded = discarded.includes(videoId) ? discarded : [...discarded, videoId];
+  const saveResult = await storage.set({ discarded: updatedDiscarded });
+  if (!saveResult?.ok) {
+    alert('No se pudo ocultar el video. Revisa tu conexión e inténtalo de nuevo.');
+    return;
+  }
+  discarded = updatedDiscarded;
+  allVideos = allVideos.filter(v => v.id !== videoId);
+  selectedFeedIds.delete(videoId);
+  removeCardsFromDomAndList(new Set([videoId]));
 }
 
 function toggleLibraryVideoFavorite(videoId) {
   const video = library.find(v => v.id === videoId);
-  if (video) {
-    video.favorite = !video.favorite;
-    storage.set({ library }, () => {
-      renderVideos();
-    });
+  if (!video) return;
+
+  video.favorite = !video.favorite;
+  storage.set({ library });
+
+  const card = findRenderedCard(videoId);
+  if (card) {
+    const favBtn = card.querySelector('.btn-favorite');
+    if (favBtn) {
+      favBtn.classList.toggle('active', video.favorite);
+      favBtn.textContent = video.favorite ? '★' : '☆';
+    }
   }
 }
 
 function updateLibraryVideoCategory(videoId, newCategory) {
   const video = library.find(v => v.id === videoId);
-  if (video) {
-    video.category = newCategory;
-    video.types = [newCategory];
-    storage.set({ library }, () => {
-      renderVideos();
-    });
+  if (!video) return;
+
+  video.category = newCategory;
+  video.types = [newCategory];
+  storage.set({ library });
+
+  if (activeTab === 'library' && !matchesLibraryFilters(video)) {
+    removeCardsFromDomAndList(new Set([videoId]));
   }
 }
 
 function updateLibraryVideoLevel(videoId, newLevel) {
   const video = library.find(v => v.id === videoId);
-  if (video) {
-    video.level = newLevel;
-    storage.set({ library }, () => {
-      renderVideos();
-    });
+  if (!video) return;
+
+  video.level = newLevel;
+  storage.set({ library });
+
+  if (activeTab === 'library' && !matchesLibraryFilters(video)) {
+    removeCardsFromDomAndList(new Set([videoId]));
   }
 }
 
 function updateLibraryVideoChannel(videoId, newChannelName) {
   const video = library.find(v => v.id === videoId);
-  if (video) {
-    video.channelName = (newChannelName || 'Manual').trim();
-    storage.set({ library }, () => {
-      updateChannelFilterOptions();
-      renderVideos();
-    });
+  if (!video) return;
+
+  video.channelName = (newChannelName || 'Manual').trim();
+  storage.set({ library }, () => {
+    updateChannelFilterOptions();
+  });
+
+  if (activeTab === 'library' && !matchesLibraryFilters(video)) {
+    removeCardsFromDomAndList(new Set([videoId]));
+  }
+}
+
+function buildLibraryTagsHtml(video) {
+  const videoTags = Array.isArray(video.customTags) ? video.customTags : (video.customTag ? [video.customTag] : []);
+  const tagPillsHtml = videoTags.map(t => (
+    `<span class="badge video-tag-pill">${t} <span class="video-tag-remove" data-id="${video.id}" data-tag="${t}" title="Quitar etiqueta">&times;</span></span>`
+  )).join('');
+
+  const availableTagsToAdd = customTags.filter(t => !videoTags.includes(t));
+  const addTagSelectHtml = availableTagsToAdd.length > 0 ? `
+    <select class="library-add-tag-select badge" data-id="${video.id}" title="Añadir etiqueta">
+      <option value="" disabled selected>+ Etiqueta</option>
+      ${availableTagsToAdd.map(t => `<option value="${t}">${t}</option>`).join('')}
+    </select>
+  ` : '';
+
+  return `${tagPillsHtml}${addTagSelectHtml}`;
+}
+
+function refreshLibraryCardTags(video) {
+  const card = findRenderedCard(video.id);
+  if (!card) return;
+  const tagsSlot = card.querySelector('.library-tags-slot');
+  if (tagsSlot) {
+    tagsSlot.innerHTML = buildLibraryTagsHtml(video);
   }
 }
 
 function addTagToLibraryVideo(videoId, tag) {
   const video = library.find(v => v.id === videoId);
-  if (video && tag) {
-    if (!Array.isArray(video.customTags)) {
-      video.customTags = video.customTag ? [video.customTag] : [];
-    }
-    if (!video.customTags.includes(tag)) {
-      video.customTags.push(tag);
-      storage.set({ library }, () => {
-        renderVideos();
-      });
+  if (!video || !tag) return;
+
+  if (!Array.isArray(video.customTags)) {
+    video.customTags = video.customTag ? [video.customTag] : [];
+  }
+  if (!video.customTags.includes(tag)) {
+    video.customTags.push(tag);
+    storage.set({ library });
+
+    if (activeTab === 'library' && !matchesLibraryFilters(video)) {
+      removeCardsFromDomAndList(new Set([videoId]));
+    } else {
+      refreshLibraryCardTags(video);
     }
   }
 }
 
 function removeTagFromLibraryVideo(videoId, tag) {
   const video = library.find(v => v.id === videoId);
-  if (video) {
-    if (!Array.isArray(video.customTags)) {
-      video.customTags = video.customTag ? [video.customTag] : [];
-    }
-    video.customTags = video.customTags.filter(t => t !== tag);
-    storage.set({ library }, () => {
-      renderVideos();
-    });
+  if (!video) return;
+
+  if (!Array.isArray(video.customTags)) {
+    video.customTags = video.customTag ? [video.customTag] : [];
+  }
+  video.customTags = video.customTags.filter(t => t !== tag);
+  storage.set({ library });
+
+  if (activeTab === 'library' && !matchesLibraryFilters(video)) {
+    removeCardsFromDomAndList(new Set([videoId]));
+  } else {
+    refreshLibraryCardTags(video);
   }
 }
 
+function createFeedCardElement(v) {
+  const card = document.createElement('div');
+  const isSelected = selectedFeedIds.has(v.id);
+  card.className = isSelected ? 'video-item is-selected' : 'video-item';
+  card.setAttribute('data-id', v.id);
+
+  const categoryBadges = (v.types || ['unknown']).map(t => {
+    const name = CATEGORY_NAMES[t] || 'Otros';
+    return `<span class="badge">${name.toUpperCase()}</span>`;
+  }).join(' ');
+
+  const durationBadge = v.durationSeconds ? `<span class="badge duration">${formatDuration(v.durationSeconds)}</span>` : '';
+
+  card.innerHTML = `
+    <label class="video-select-label" title="Seleccionar video para acción en lote">
+      <input type="checkbox" class="feed-select-checkbox" data-id="${v.id}" ${isSelected ? 'checked' : ''}>
+    </label>
+    <img src="${v.thumbnail}" class="thumbnail" alt="thumbnail" loading="lazy" decoding="async">
+    <div class="video-info">
+      <div class="video-title">${v.title}</div>
+      <div class="badges">
+        <span class="badge priority">Prio: ${v.priority}</span>
+        <span class="badge">${v.channelName}</span>
+        ${categoryBadges}
+        <span class="badge">${(v.level || 'basic').toUpperCase()}</span>
+        ${durationBadge}
+      </div>
+    </div>
+    <div class="video-actions">
+      <button class="btn-discard" data-id="${v.id}">Ocultar</button>
+      <button class="btn-save" data-id="${v.id}">Guardar</button>
+    </div>
+  `;
+  return card;
+}
+
+function createLibraryCardElement(v) {
+  const card = document.createElement('div');
+  card.className = 'video-item';
+  card.setAttribute('data-id', v.id);
+
+  const durationBadge = v.durationSeconds ? `<span class="badge duration">${formatDuration(v.durationSeconds)}</span>` : '';
+
+  const selectOptions = Object.entries(CATEGORY_NAMES).map(([key, label]) => (
+    `<option value="${key}" ${v.category === key ? 'selected' : ''}>${label}</option>`
+  )).join('');
+
+  const levelOptions = Object.keys(LEVELS).map((key) => (
+    `<option value="${key}" ${v.level === key ? 'selected' : ''}>${key.toUpperCase()}</option>`
+  )).join('');
+
+  const cardChannelMap = new Map();
+  (channels || []).forEach(ch => {
+    if (ch && ch.name && ch.name.trim()) {
+      const trimmed = ch.name.trim();
+      cardChannelMap.set(trimmed.toLowerCase(), trimmed);
+    }
+  });
+  cardChannelMap.set('manual', 'Manual');
+  if (v.channelName && v.channelName.trim()) {
+    const currentTrimmed = v.channelName.trim();
+    if (!cardChannelMap.has(currentTrimmed.toLowerCase())) {
+      cardChannelMap.set(currentTrimmed.toLowerCase(), currentTrimmed);
+    }
+  }
+
+  const videoChannelLower = (v.channelName || 'Manual').trim().toLowerCase();
+  const channelOptions = Array.from(cardChannelMap.values()).map(chName => {
+    const isSelected = chName.toLowerCase() === videoChannelLower;
+    return `<option value="${chName}" ${isSelected ? 'selected' : ''}>${chName}</option>`;
+  }).join('');
+
+  card.innerHTML = `
+    <img src="${v.thumbnail}" class="thumbnail" alt="thumbnail" loading="lazy" decoding="async">
+    <div class="video-info">
+      <div class="video-title">${v.title}</div>
+      <div class="badges">
+        <span class="badge priority">Prio: ${v.priority}</span>
+        <select class="library-channel-select badge" data-id="${v.id}">
+          ${channelOptions}
+        </select>
+        <select class="library-level-select badge" data-id="${v.id}">
+          ${levelOptions}
+        </select>
+        <span class="library-tags-slot" style="display: contents;">${buildLibraryTagsHtml(v)}</span>
+        ${durationBadge}
+      </div>
+    </div>
+    <div class="video-actions">
+      <button class="btn-favorite ${v.favorite ? 'active' : ''}" data-id="${v.id}">${v.favorite ? '★' : '☆'}</button>
+      <select class="library-select" data-id="${v.id}">
+        ${selectOptions}
+      </select>
+      <button class="btn-danger btn-remove" data-id="${v.id}">Eliminar</button>
+    </div>
+  `;
+  return card;
+}
+
+function updateScrollSentinel() {
+  const sentinelEl = document.getElementById('scrollSentinel');
+  const loadMoreBtn = document.getElementById('loadMoreBtn');
+  if (!sentinelEl) return;
+
+  const remaining = Math.max(0, currentRenderItems.length - renderedCount);
+  if (remaining > 0) {
+    sentinelEl.style.display = 'flex';
+    if (loadMoreBtn) {
+      loadMoreBtn.textContent = `Cargar más videos (${remaining} restantes)`;
+    }
+  } else {
+    sentinelEl.style.display = 'none';
+  }
+}
+
+function renderNextVideoBatch() {
+  const videoListEl = document.getElementById('videoList');
+  if (!videoListEl || renderedCount >= currentRenderItems.length) {
+    updateScrollSentinel();
+    return;
+  }
+
+  const nextSlice = currentRenderItems.slice(renderedCount, renderedCount + RENDER_PAGE_SIZE);
+  const fragment = document.createDocumentFragment();
+  const builder = activeTab === 'feed' ? createFeedCardElement : createLibraryCardElement;
+
+  nextSlice.forEach(v => {
+    fragment.appendChild(builder(v));
+  });
+
+  videoListEl.appendChild(fragment);
+  renderedCount += nextSlice.length;
+  updateScrollSentinel();
+  updateFeedBatchBar();
+}
+
+function setupScrollObserver() {
+  const sentinelEl = document.getElementById('scrollSentinel');
+  if (!sentinelEl || typeof IntersectionObserver === 'undefined') return;
+  if (scrollObserver) scrollObserver.disconnect();
+
+  scrollObserver = new IntersectionObserver((entries) => {
+    if (entries.some(entry => entry.isIntersecting)) {
+      renderNextVideoBatch();
+    }
+  }, { rootMargin: '350px' });
+
+  scrollObserver.observe(sentinelEl);
+}
+
 function renderVideos() {
-  const typeFilter = (document.getElementById('typeFilter')?.value || 'all').trim();
-  const levelFilter = (document.getElementById('levelFilter')?.value || 'all').trim();
-  const channelFilter = (document.getElementById('channelFilter')?.value || 'all').trim();
-  
+  const criteria = getCurrentFilterCriteria();
+
   const presetFilterContainer = document.getElementById('presetFilterContainer');
   const customTagFilterContainer = document.getElementById('customTagFilterContainer');
   const excludeTagFilterContainer = document.getElementById('excludeTagFilterContainer');
 
   const videoListEl = document.getElementById('videoList');
-  
   const showTagFilters = (activeTab === 'library' && (customTags.length > 0 || presetFilters.length > 0));
-  if (presetFilterContainer) {
-    presetFilterContainer.style.display = showTagFilters ? 'flex' : 'none';
-  }
-  if (customTagFilterContainer) {
-    customTagFilterContainer.style.display = showTagFilters ? 'flex' : 'none';
-  }
-  if (excludeTagFilterContainer) {
-    excludeTagFilterContainer.style.display = showTagFilters ? 'flex' : 'none';
-  }
-  
+  if (presetFilterContainer) presetFilterContainer.style.display = showTagFilters ? 'flex' : 'none';
+  if (customTagFilterContainer) customTagFilterContainer.style.display = showTagFilters ? 'flex' : 'none';
+  if (excludeTagFilterContainer) excludeTagFilterContainer.style.display = showTagFilters ? 'flex' : 'none';
+
   videoListEl.innerHTML = '';
+  renderedCount = 0;
 
   if (activeTab === 'feed') {
-    const filteredVideos = allVideos.filter(v => {
-      const matchType = typeFilter === 'all' || (Array.isArray(v.types) && v.types.some(t => (t || '').toLowerCase().trim() === typeFilter.toLowerCase()));
-      const matchLevel = levelFilter === 'all' || (v.level || '').toLowerCase().trim() === levelFilter.toLowerCase();
-      const matchChannel = channelFilter === 'all' || (v.channelName || '').toLowerCase().trim() === channelFilter.toLowerCase();
-      return matchType && matchLevel && matchChannel;
-    });
-
-    if (filteredVideos.length === 0) {
+    currentRenderItems = allVideos.filter(v => matchesFeedFilters(v, criteria));
+    if (currentRenderItems.length === 0) {
       videoListEl.innerHTML = '<div class="loading-placeholder">No se encontraron videos con esos filtros en tu feed.</div>';
+      updateScrollSentinel();
+      updateFeedBatchBar();
       return;
     }
-
-    filteredVideos.forEach(v => {
-      const card = document.createElement('div');
-      card.className = 'video-item';
-      card.setAttribute('data-id', v.id);
-
-      const categoryBadges = v.types.map(t => {
-        const name = CATEGORY_NAMES[t] || 'Otros';
-        return `<span class="badge">${name.toUpperCase()}</span>`;
-      }).join(' ');
-
-      const durationBadge = v.durationSeconds ? `<span class="badge duration">${formatDuration(v.durationSeconds)}</span>` : '';
-
-      card.innerHTML = `
-        <img src="${v.thumbnail}" class="thumbnail" alt="thumbnail">
-        <div class="video-info">
-          <div class="video-title">${v.title}</div>
-          <div class="badges">
-            <span class="badge priority">Prio: ${v.priority}</span>
-            <span class="badge">${v.channelName}</span>
-            ${categoryBadges}
-            <span class="badge">${v.level.toUpperCase()}</span>
-            ${durationBadge}
-          </div>
-        </div>
-        <div class="video-actions">
-          <button class="btn-discard" data-id="${v.id}">Ocultar</button>
-          <button class="btn-save" data-id="${v.id}">Guardar</button>
-        </div>
-      `;
-      videoListEl.appendChild(card);
-    });
   } else {
-    // Biblioteca
-    const filteredVideos = library.filter(v => {
-      const videoCategory = v.category || (Array.isArray(v.types) && v.types.length > 0 ? v.types[0] : 'unknown');
-      const matchType = typeFilter === 'all' || (videoCategory || '').toLowerCase().trim() === typeFilter.toLowerCase();
-      const matchLevel = levelFilter === 'all' || (v.level || '').toLowerCase().trim() === levelFilter.toLowerCase();
-      const matchChannel = channelFilter === 'all' || (v.channelName || '').toLowerCase().trim() === channelFilter.toLowerCase();
-      
-      const videoTags = Array.isArray(v.customTags) ? v.customTags : (v.customTag ? [v.customTag] : []);
-      const videoTagsLower = videoTags.map(t => (t || '').toString().toLowerCase().trim());
-      
-      // Filtrado múltiple de etiquetas incluidas (insensible a mayúsculas/minúsculas)
-      let matchIncludeTag = false;
-      if (selectedIncludeTags.length === 0) {
-        matchIncludeTag = true;
-      } else {
-        const matchNoTag = selectedIncludeTags.includes('none') && videoTags.length === 0;
-        const matchSpecificTag = selectedIncludeTags.some(t => t !== 'none' && videoTagsLower.includes(t.toLowerCase().trim()));
-        matchIncludeTag = matchNoTag || matchSpecificTag;
-      }
-
-      // Filtrado múltiple de etiquetas excluidas (insensible a mayúsculas/minúsculas)
-      let matchExcludeTag = true;
-      if (selectedExcludeTags.length > 0) {
-        const excludeNoTag = selectedExcludeTags.includes('none') && videoTags.length === 0;
-        const excludeSpecificTag = selectedExcludeTags.some(t => t !== 'none' && videoTagsLower.includes(t.toLowerCase().trim()));
-        if (excludeNoTag || excludeSpecificTag) {
-          matchExcludeTag = false;
-        }
-      }
-      
-      return matchType && matchLevel && matchChannel && matchIncludeTag && matchExcludeTag;
-    });
-
-    const sortedLibrary = [...filteredVideos].sort((a, b) => {
-      if (a.favorite !== b.favorite) {
-        return a.favorite ? -1 : 1;
-      }
-      if (a.priority !== b.priority) {
-        return a.priority - b.priority;
-      }
+    const filteredLibrary = library.filter(v => matchesLibraryFilters(v, criteria));
+    currentRenderItems = [...filteredLibrary].sort((a, b) => {
+      if (a.favorite !== b.favorite) return a.favorite ? -1 : 1;
+      if (a.priority !== b.priority) return a.priority - b.priority;
       return new Date(b.date).getTime() - new Date(a.date).getTime();
     });
 
-    if (sortedLibrary.length === 0) {
+    if (currentRenderItems.length === 0) {
       videoListEl.innerHTML = '<div class="loading-placeholder">Tu biblioteca está vacía o no hay videos que coincidan con los filtros.</div>';
+      updateScrollSentinel();
+      updateFeedBatchBar();
       return;
     }
-
-    sortedLibrary.forEach(v => {
-      const card = document.createElement('div');
-      card.className = 'video-item';
-      card.setAttribute('data-id', v.id);
-
-      const durationBadge = v.durationSeconds ? `<span class="badge duration">${formatDuration(v.durationSeconds)}</span>` : '';
-
-      const selectOptions = Object.entries(CATEGORY_NAMES).map(([key, label]) => {
-        return `<option value="${key}" ${v.category === key ? 'selected' : ''}>${label}</option>`;
-      }).join('');
-
-      const levelOptions = Object.entries(LEVELS).map(([key, labelList]) => {
-        return `<option value="${key}" ${v.level === key ? 'selected' : ''}>${key.toUpperCase()}</option>`;
-      }).join('');
-
-      // Construir opciones de canales para la tarjeta asegurando que el canal actual siempre esté disponible y seleccionado
-      const cardChannelMap = new Map();
-      (channels || []).forEach(ch => {
-        if (ch && ch.name && ch.name.trim()) {
-          const trimmed = ch.name.trim();
-          cardChannelMap.set(trimmed.toLowerCase(), trimmed);
-        }
-      });
-      cardChannelMap.set('manual', 'Manual');
-      if (v.channelName && v.channelName.trim()) {
-        const currentTrimmed = v.channelName.trim();
-        if (!cardChannelMap.has(currentTrimmed.toLowerCase())) {
-          cardChannelMap.set(currentTrimmed.toLowerCase(), currentTrimmed);
-        }
-      }
-
-      const videoChannelLower = (v.channelName || 'Manual').trim().toLowerCase();
-      const channelOptions = Array.from(cardChannelMap.values()).map(chName => {
-        const isSelected = chName.toLowerCase() === videoChannelLower;
-        return `<option value="${chName}" ${isSelected ? 'selected' : ''}>${chName}</option>`;
-      }).join('');
-
-      const videoTags = Array.isArray(v.customTags) ? v.customTags : (v.customTag ? [v.customTag] : []);
-      const tagPillsHtml = videoTags.map(t => {
-        return `<span class="badge video-tag-pill">${t} <span class="video-tag-remove" data-id="${v.id}" data-tag="${t}" title="Quitar etiqueta">&times;</span></span>`;
-      }).join('');
-
-      const availableTagsToAdd = customTags.filter(t => !videoTags.includes(t));
-      const addTagSelectHtml = (availableTagsToAdd.length > 0) ? `
-        <select class="library-add-tag-select badge" data-id="${v.id}" title="Añadir etiqueta">
-          <option value="" disabled selected>+ Etiqueta</option>
-          ${availableTagsToAdd.map(t => `<option value="${t}">${t}</option>`).join('')}
-        </select>
-      ` : '';
-
-      card.innerHTML = `
-        <img src="${v.thumbnail}" class="thumbnail" alt="thumbnail">
-        <div class="video-info">
-          <div class="video-title">${v.title}</div>
-          <div class="badges">
-            <span class="badge priority">Prio: ${v.priority}</span>
-            <select class="library-channel-select badge" data-id="${v.id}">
-              ${channelOptions}
-            </select>
-            <select class="library-level-select badge" data-id="${v.id}">
-              ${levelOptions}
-            </select>
-            ${tagPillsHtml}
-            ${addTagSelectHtml}
-            ${durationBadge}
-          </div>
-        </div>
-        <div class="video-actions">
-          <button class="btn-favorite ${v.favorite ? 'active' : ''}" data-id="${v.id}">${v.favorite ? '★' : '☆'}</button>
-          <select class="library-select" data-id="${v.id}">
-            ${selectOptions}
-          </select>
-          <button class="btn-danger btn-remove" data-id="${v.id}">Eliminar</button>
-        </div>
-      `;
-      videoListEl.appendChild(card);
-    });
   }
+
+  renderNextVideoBatch();
 }
 
 function extractPlaylistId(url) {
@@ -2621,9 +3004,407 @@ async function addVideoFromUrl(url, addBtn) {
 
     library = updatedLibrary;
     updateChannelFilterOptions();
+    if (typeof updateMissingDurationsSummary === 'function') {
+      updateMissingDurationsSummary();
+    }
     renderVideos();
   } finally {
     addBtn.disabled = false;
     addBtn.textContent = 'Añadir a Biblioteca';
+  }
+}
+
+// --- Library Maintenance Tools ---
+
+let maintenanceRunning = false;
+let maintenanceCancelled = false;
+let pendingUnavailableIds = [];
+
+function updateMissingDurationsSummary() {
+  const summaryEl = document.getElementById('missingDurationsSummary');
+  const fillBtn = document.getElementById('fillDurationsBtn');
+  const missingCount = library.filter(v => !(Number(v?.durationSeconds) > 0)).length;
+
+  if (summaryEl) {
+    if (library.length === 0) {
+      summaryEl.textContent = 'Tu biblioteca está vacía.';
+    } else if (missingCount === 0) {
+      summaryEl.textContent = 'Todos los videos de tu biblioteca tienen duración registrada.';
+    } else {
+      summaryEl.textContent = `${missingCount} video${missingCount === 1 ? '' : 's'} en tu biblioteca aún no tiene${missingCount === 1 ? '' : 'n'} duración registrada.`;
+    }
+  }
+
+  if (fillBtn && !maintenanceRunning) {
+    fillBtn.disabled = missingCount === 0;
+  }
+}
+
+function setMaintenanceUiState(running) {
+  maintenanceRunning = running;
+  const fillBtn = document.getElementById('fillDurationsBtn');
+  const cancelBtn = document.getElementById('cancelMaintenanceBtn');
+  const checkBtn = document.getElementById('checkUnavailableBtn');
+  const deleteBtn = document.getElementById('deleteUnavailableBtn');
+
+  if (fillBtn) {
+    const missingCount = library.filter(v => !(Number(v?.durationSeconds) > 0)).length;
+    fillBtn.disabled = running || missingCount === 0;
+  }
+  if (cancelBtn) {
+    cancelBtn.hidden = !running;
+    cancelBtn.style.display = running ? 'inline-block' : 'none';
+    cancelBtn.disabled = !running;
+  }
+  if (checkBtn) {
+    checkBtn.disabled = running || library.length === 0;
+  }
+  if (deleteBtn) {
+    const hasPending = pendingUnavailableIds.length > 0;
+    deleteBtn.hidden = !hasPending;
+    deleteBtn.style.display = hasPending ? 'inline-block' : 'none';
+    deleteBtn.disabled = running || !hasPending;
+  }
+}
+
+async function updateMissingLibraryDurations() {
+  if (maintenanceRunning) return;
+  const statusEl = document.getElementById('durationMaintenanceStatus');
+  const targets = library.filter(v => v?.id && !(Number(v.durationSeconds) > 0));
+
+  if (targets.length === 0) {
+    if (statusEl) statusEl.textContent = 'Todos los videos ya tienen duración registrada.';
+    updateMissingDurationsSummary();
+    return;
+  }
+
+  maintenanceCancelled = false;
+  setMaintenanceUiState(true);
+
+  try {
+    const cache = loadDurationCache();
+    const resolvedDurations = new Map();
+    const uncachedTargets = [];
+
+    targets.forEach(video => {
+      const cachedDur = Number(cache[video.id]);
+      if (cachedDur > 0) {
+        resolvedDurations.set(video.id, cachedDur);
+      } else {
+        uncachedTargets.push(video);
+      }
+    });
+
+    const persistResolvedBatch = async (updatesMap) => {
+      if (updatesMap.size === 0) return false;
+      const nextLibrary = library.map(v => {
+        if (!v || !updatesMap.has(v.id)) return v;
+        return { ...v, durationSeconds: updatesMap.get(v.id) };
+      });
+      const saveResult = await storage.set({ library: nextLibrary });
+      if (!saveResult?.ok) {
+        throw new Error('No se pudo guardar el progreso de duraciones en la base de datos.');
+      }
+      library = nextLibrary;
+      return true;
+    };
+
+    let updatedCount = 0;
+    if (resolvedDurations.size > 0) {
+      await persistResolvedBatch(resolvedDurations);
+      updatedCount += resolvedDurations.size;
+      if (statusEl) {
+        statusEl.textContent = `Se aplicaron ${updatedCount} duraciones desde caché local. Consultando ${uncachedTargets.length} pendientes...`;
+      }
+    }
+
+    if (uncachedTargets.length > 0) {
+      let processed = 0;
+      let failedCount = 0;
+      let pendingBatch = new Map();
+      let cacheDirty = false;
+      const BATCH_SAVE_SIZE = 10;
+
+      for (let i = 0; i < uncachedTargets.length; i += 2) {
+        if (maintenanceCancelled) break;
+        const chunk = uncachedTargets.slice(i, i + 2);
+
+        if (statusEl) {
+          statusEl.textContent = `Consultando duraciones (${processed}/${uncachedTargets.length})... Actualizados: ${updatedCount}`;
+        }
+
+        const results = await Promise.all(chunk.map(async (video) => {
+          const duration = await getVideoDuration(video.id);
+          return { id: video.id, duration };
+        }));
+
+        results.forEach(({ id, duration }) => {
+          processed += 1;
+          if (Number(duration) > 0) {
+            const cleanDuration = Math.round(Number(duration));
+            pendingBatch.set(id, cleanDuration);
+            cache[id] = cleanDuration;
+            cacheDirty = true;
+          } else {
+            failedCount += 1;
+          }
+        });
+
+        if (pendingBatch.size >= BATCH_SAVE_SIZE) {
+          await persistResolvedBatch(pendingBatch);
+          updatedCount += pendingBatch.size;
+          pendingBatch.clear();
+          if (cacheDirty) {
+            saveDurationCache(cache);
+            cacheDirty = false;
+          }
+        }
+      }
+
+      if (pendingBatch.size > 0) {
+        await persistResolvedBatch(pendingBatch);
+        updatedCount += pendingBatch.size;
+        pendingBatch.clear();
+      }
+      if (cacheDirty) {
+        saveDurationCache(cache);
+      }
+
+      if (statusEl) {
+        if (maintenanceCancelled) {
+          statusEl.textContent = `Proceso cancelado. Se actualizaron ${updatedCount} duraciones.`;
+        } else {
+          statusEl.textContent = `Completado: ${updatedCount} duraciones actualizadas${failedCount > 0 ? `, ${failedCount} sin datos` : ''}.`;
+        }
+      }
+    } else if (statusEl) {
+      statusEl.textContent = `Completado desde caché local: ${updatedCount} duraciones actualizadas.`;
+    }
+
+    if (activeTab === 'library' && updatedCount > 0) {
+      renderVideos();
+    }
+  } catch (err) {
+    console.error('Error actualizando duraciones:', err);
+    if (statusEl) {
+      statusEl.textContent = 'Ocurrió un error al guardar duraciones. Intenta de nuevo.';
+    }
+  } finally {
+    maintenanceCancelled = false;
+    setMaintenanceUiState(false);
+    updateMissingDurationsSummary();
+  }
+}
+
+async function checkVideoPlayabilityStatus(videoId) {
+  if (!videoId) return 'UNKNOWN';
+  try {
+    const watchUrl = `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}`;
+    const res = await fetchProxy(watchUrl, { timeout: 9000 });
+    if (!res || !res.ok) return 'UNKNOWN';
+
+    const html = await res.text();
+    if (!html) return 'UNKNOWN';
+
+    const statusMatch = html.match(/"playabilityStatus"\s*:\s*\{\s*"status"\s*:\s*"([^"]+)"/);
+    if (!statusMatch) return 'UNKNOWN';
+
+    const status = statusMatch[1];
+    if (status === 'OK' || status === 'LIVE_STREAM_OFFLINE' || status === 'CONTENT_CHECK_REQUIRED') {
+      return 'OK';
+    }
+    if (status === 'ERROR') {
+      return 'UNAVAILABLE';
+    }
+
+    const snippetStart = statusMatch.index || 0;
+    const playabilitySnippet = html.slice(snippetStart, snippetStart + 600);
+    if (status === 'UNPLAYABLE') {
+      if (/member|miembros|premium|rent|buy|purchase|alquiler|comprar/i.test(playabilitySnippet)) {
+        return 'OK';
+      }
+      return 'UNAVAILABLE';
+    }
+    if (status === 'LOGIN_REQUIRED') {
+      if (/private|privado|unavailable|no disponible/i.test(playabilitySnippet)) {
+        return 'UNAVAILABLE';
+      }
+      return 'OK';
+    }
+    return 'OK';
+  } catch (err) {
+    return 'UNKNOWN';
+  }
+}
+
+async function scanUnavailableLibraryVideos() {
+  if (maintenanceRunning) return;
+  const statusEl = document.getElementById('unavailableMaintenanceStatus');
+  const deleteBtn = document.getElementById('deleteUnavailableBtn');
+  const targets = library.filter(v => v?.id);
+
+  if (targets.length === 0) {
+    if (statusEl) statusEl.textContent = 'Tu biblioteca está vacía.';
+    return;
+  }
+
+  pendingUnavailableIds = [];
+  if (deleteBtn) {
+    deleteBtn.hidden = true;
+    deleteBtn.style.display = 'none';
+    deleteBtn.disabled = true;
+  }
+
+  maintenanceCancelled = false;
+  setMaintenanceUiState(true);
+
+  try {
+    const suspects = [];
+    let checked = 0;
+    let oembedNetworkErrors = 0;
+    const NOEMBED_BATCH = 10;
+
+    for (let i = 0; i < targets.length; i += NOEMBED_BATCH) {
+      if (maintenanceCancelled) break;
+      const chunk = targets.slice(i, i + NOEMBED_BATCH);
+      if (statusEl) {
+        statusEl.textContent = `Fase 1/2: Analizando disponibilidad (${checked}/${targets.length})...`;
+      }
+
+      const results = await Promise.all(chunk.map(async (video) => {
+        try {
+          const url = `https://noembed.com/embed?url=${encodeURIComponent(`https://www.youtube.com/watch?v=${video.id}`)}`;
+          const res = await fetchWithTimeout(url, { method: 'GET' }, 7000);
+          if (!res.ok) {
+            if (res.status === 404 || res.status === 400) {
+              return { id: video.id, suspect: true };
+            }
+            return { id: video.id, networkError: true };
+          }
+          const data = await res.json();
+          if (data && data.error) {
+            if (/404|400|401|403|not found|unauthorized|bad request/i.test(String(data.error))) {
+              return { id: video.id, suspect: true };
+            }
+            return { id: video.id, networkError: true };
+          }
+          return { id: video.id, suspect: false };
+        } catch (err) {
+          return { id: video.id, networkError: true };
+        }
+      }));
+
+      results.forEach(item => {
+        checked += 1;
+        if (item.networkError) oembedNetworkErrors += 1;
+        if (item.suspect) suspects.push(item.id);
+      });
+    }
+
+    if (maintenanceCancelled) {
+      if (statusEl) statusEl.textContent = 'Análisis cancelado.';
+      return;
+    }
+
+    if (oembedNetworkErrors === targets.length) {
+      if (statusEl) statusEl.textContent = 'No se pudo conectar con el servicio de verificación. Revisa tu conexión.';
+      return;
+    }
+
+    const confirmedUnavailable = [];
+    let unverifiedSuspects = 0;
+
+    if (suspects.length > 0) {
+      for (let i = 0; i < suspects.length; i += 3) {
+        if (maintenanceCancelled) break;
+        const chunk = suspects.slice(i, i + 3);
+        if (statusEl) {
+          statusEl.textContent = `Fase 2/2: Confirmando ${i}/${suspects.length} sospechosos...`;
+        }
+
+        const statuses = await Promise.all(chunk.map(async (id) => ({
+          id,
+          state: await checkVideoPlayabilityStatus(id)
+        })));
+
+        statuses.forEach(({ id, state }) => {
+          if (state === 'UNAVAILABLE') {
+            confirmedUnavailable.push(id);
+          } else if (state === 'UNKNOWN') {
+            unverifiedSuspects += 1;
+          }
+        });
+      }
+    }
+
+    if (maintenanceCancelled) {
+      pendingUnavailableIds = [];
+      if (statusEl) statusEl.textContent = 'Análisis cancelado antes de confirmar resultados.';
+      return;
+    }
+
+    pendingUnavailableIds = confirmedUnavailable;
+
+    if (confirmedUnavailable.length === 0) {
+      if (statusEl) {
+        statusEl.textContent = unverifiedSuspects > 0
+          ? `No se confirmaron videos eliminados (${unverifiedSuspects} no pudieron verificarse por red/proxy).`
+          : 'Análisis completado: todos los videos verificados siguen disponibles.';
+      }
+    } else {
+      const count = confirmedUnavailable.length;
+      if (statusEl) {
+        statusEl.textContent = `Se detectaron ${count} video${count === 1 ? '' : 's'} no disponible${count === 1 ? '' : 's'} en YouTube. Pulsa el botón para confirmar su eliminación.`;
+      }
+      if (deleteBtn) {
+        deleteBtn.textContent = `Eliminar ${count} video${count === 1 ? '' : 's'} no disponible${count === 1 ? '' : 's'}`;
+        deleteBtn.hidden = false;
+        deleteBtn.style.display = 'inline-block';
+        deleteBtn.disabled = false;
+      }
+    }
+  } catch (err) {
+    console.error('Error escaneando videos no disponibles:', err);
+    if (statusEl) {
+      statusEl.textContent = 'Ocurrió un error al analizar disponibilidad.';
+    }
+  } finally {
+    maintenanceCancelled = false;
+    setMaintenanceUiState(false);
+  }
+}
+
+async function deletePendingUnavailableVideos() {
+  if (maintenanceRunning || pendingUnavailableIds.length === 0) return;
+  const statusEl = document.getElementById('unavailableMaintenanceStatus');
+  const count = pendingUnavailableIds.length;
+
+  const confirmed = typeof confirm === 'function'
+    ? confirm(`Se eliminarán ${count} video${count === 1 ? '' : 's'} no disponible${count === 1 ? '' : 's'} de tu biblioteca. ¿Deseas continuar?`)
+    : true;
+  if (!confirmed) return;
+
+  const removeSet = new Set(pendingUnavailableIds);
+  const nextLibrary = library.filter(v => !removeSet.has(v?.id));
+  const deletedCount = library.length - nextLibrary.length;
+
+  const saveResult = await storage.set({ library: nextLibrary });
+  if (!saveResult?.ok) {
+    alert('No se pudieron eliminar los videos en la base de datos. Intenta de nuevo.');
+    return;
+  }
+
+  library = nextLibrary;
+  pendingUnavailableIds = [];
+  updateChannelFilterOptions();
+  updateMissingDurationsSummary();
+  setMaintenanceUiState(false);
+
+  if (statusEl) {
+    statusEl.textContent = `Se eliminaron ${deletedCount} video${deletedCount === 1 ? '' : 's'} no disponible${deletedCount === 1 ? '' : 's'} de tu biblioteca.`;
+  }
+
+  if (activeTab === 'library') {
+    renderVideos();
   }
 }
