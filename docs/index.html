@@ -93,6 +93,21 @@
             </select>
           </div>
 
+          <div class="filter-group" id="librarySortContainer" style="display: none;">
+            <label for="librarySortSelect">Ordenar por</label>
+            <select id="librarySortSelect">
+              <option value="default">Destacados (Fav → Prio → Fecha)</option>
+              <option value="duration_asc">Duración: más cortos primero</option>
+              <option value="duration_desc">Duración: más largos primero</option>
+              <option value="date_desc">Publicación: más recientes</option>
+              <option value="date_asc">Publicación: más antiguos</option>
+              <option value="level_asc">Nivel: Básico → Avanzado</option>
+              <option value="level_desc">Nivel: Avanzado → Básico</option>
+              <option value="channel_asc">Canal (A → Z)</option>
+              <option value="title_asc">Título (A → Z)</option>
+            </select>
+          </div>
+
           <div class="filter-group" id="presetFilterContainer" style="display: none;">
             <div style="display: flex; justify-content: space-between; align-items: center;">
               <label for="presetFilterSelect">Filtro Guardado</label>

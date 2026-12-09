@@ -179,6 +179,13 @@ let activePresetFilterId = '';
 
 // Paginación incremental y selección en lote (Feed / Biblioteca)
 const RENDER_PAGE_SIZE = 24;
+const LIBRARY_SORT_STORAGE_KEY = 'yt_fitness_library_sort';
+const LEVEL_SORT_ORDER = {
+  basic: 1,
+  intermediate: 2,
+  advanced: 3
+};
+let librarySort = 'default';
 let currentRenderItems = [];
 let renderedCount = 0;
 let selectedFeedIds = new Set();
@@ -535,6 +542,14 @@ document.addEventListener('DOMContentLoaded', () => {
   document.getElementById('typeFilter').addEventListener('change', renderVideos);
   document.getElementById('levelFilter').addEventListener('change', renderVideos);
   document.getElementById('channelFilter').addEventListener('change', renderVideos);
+
+  const librarySortSelect = document.getElementById('librarySortSelect');
+  setLibrarySort(loadSavedLibrarySort(), false);
+  if (librarySortSelect) {
+    librarySortSelect.addEventListener('change', (e) => {
+      setLibrarySort(e.target.value, true);
+    });
+  }
   
   // Multi-select Tag Filters Dropdown Controls
   const includeTagsDropdown = document.getElementById('includeTagsDropdown');
@@ -2411,14 +2426,177 @@ function setupScrollObserver() {
   scrollObserver.observe(sentinelEl);
 }
 
+function normalizeDurationSeconds(video) {
+  const seconds = Number(video?.durationSeconds);
+  return Number.isFinite(seconds) && seconds > 0 ? seconds : null;
+}
+
+function normalizeDateMs(video) {
+  const ts = video?.date ? new Date(video.date).getTime() : NaN;
+  return Number.isFinite(ts) ? ts : 0;
+}
+
+function normalizePriority(video) {
+  const prio = Number(video?.priority);
+  return Number.isFinite(prio) ? prio : 999;
+}
+
+function compareFavorite(a, b) {
+  const favA = Boolean(a?.favorite);
+  const favB = Boolean(b?.favorite);
+  if (favA === favB) return 0;
+  return favA ? -1 : 1;
+}
+
+function compareTitleAsc(a, b) {
+  return String(a?.title || '').localeCompare(String(b?.title || ''), undefined, { sensitivity: 'base' });
+}
+
+function compareDates(a, b, direction = 'desc') {
+  const da = normalizeDateMs(a);
+  const db = normalizeDateMs(b);
+  if (da === db) return 0;
+  // Missing or invalid dates always sort last regardless of direction
+  if (da === 0) return 1;
+  if (db === 0) return -1;
+  return direction === 'asc' ? da - db : db - da;
+}
+
+function compareDuration(a, b, direction = 'asc') {
+  const da = normalizeDurationSeconds(a);
+  const db = normalizeDurationSeconds(b);
+  if (da === db) return 0;
+  // Videos without a registered duration always sort last in both directions
+  if (da === null) return 1;
+  if (db === null) return -1;
+  return direction === 'asc' ? da - db : db - da;
+}
+
+function compareLevel(a, b, direction = 'asc') {
+  const ra = LEVEL_SORT_ORDER[String(a?.level || '').toLowerCase().trim()] ?? 99;
+  const rb = LEVEL_SORT_ORDER[String(b?.level || '').toLowerCase().trim()] ?? 99;
+  if (ra === rb) return 0;
+  if (ra === 99) return 1;
+  if (rb === 99) return -1;
+  return direction === 'asc' ? ra - rb : rb - ra;
+}
+
+function compareWithPipeline(a, b, pipeline) {
+  for (const comparator of pipeline) {
+    const diff = comparator(a, b);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+const LIBRARY_SORT_PIPELINES = {
+  default: [
+    compareFavorite,
+    (a, b) => normalizePriority(a) - normalizePriority(b),
+    (a, b) => compareDates(a, b, 'desc'),
+    compareTitleAsc
+  ],
+  duration_asc: [
+    (a, b) => compareDuration(a, b, 'asc'),
+    compareFavorite,
+    (a, b) => compareDates(a, b, 'desc'),
+    compareTitleAsc
+  ],
+  duration_desc: [
+    (a, b) => compareDuration(a, b, 'desc'),
+    compareFavorite,
+    (a, b) => compareDates(a, b, 'desc'),
+    compareTitleAsc
+  ],
+  date_desc: [
+    (a, b) => compareDates(a, b, 'desc'),
+    (a, b) => normalizePriority(a) - normalizePriority(b),
+    compareTitleAsc
+  ],
+  date_asc: [
+    (a, b) => compareDates(a, b, 'asc'),
+    (a, b) => normalizePriority(a) - normalizePriority(b),
+    compareTitleAsc
+  ],
+  level_asc: [
+    (a, b) => compareLevel(a, b, 'asc'),
+    (a, b) => compareDuration(a, b, 'asc'),
+    (a, b) => compareDates(a, b, 'desc'),
+    compareTitleAsc
+  ],
+  level_desc: [
+    (a, b) => compareLevel(a, b, 'desc'),
+    (a, b) => compareDuration(a, b, 'desc'),
+    (a, b) => compareDates(a, b, 'desc'),
+    compareTitleAsc
+  ],
+  channel_asc: [
+    (a, b) => String(a?.channelName || 'Manual').trim().localeCompare(
+      String(b?.channelName || 'Manual').trim(),
+      undefined,
+      { sensitivity: 'base' }
+    ),
+    (a, b) => compareDates(a, b, 'desc'),
+    compareTitleAsc
+  ],
+  title_asc: [
+    compareTitleAsc,
+    (a, b) => compareDates(a, b, 'desc')
+  ]
+};
+
+function isValidLibrarySort(sortKey) {
+  return Boolean(sortKey) && Object.prototype.hasOwnProperty.call(LIBRARY_SORT_PIPELINES, sortKey);
+}
+
+function loadSavedLibrarySort() {
+  try {
+    const saved = localStorage.getItem(LIBRARY_SORT_STORAGE_KEY);
+    return isValidLibrarySort(saved) ? saved : 'default';
+  } catch (e) {
+    return 'default';
+  }
+}
+
+function setLibrarySort(sortKey, shouldRender = false) {
+  librarySort = isValidLibrarySort(sortKey) ? sortKey : 'default';
+  const selectEl = document.getElementById('librarySortSelect');
+  if (selectEl) selectEl.value = librarySort;
+  try {
+    localStorage.setItem(LIBRARY_SORT_STORAGE_KEY, librarySort);
+  } catch (e) {
+    // Ignorar errores de almacenamiento privado
+  }
+  if (shouldRender && activeTab === 'library') {
+    renderVideos();
+  }
+}
+
+function getCurrentLibrarySort() {
+  const selectEl = document.getElementById('librarySortSelect');
+  const selectVal = selectEl?.value;
+  if (isValidLibrarySort(selectVal)) {
+    librarySort = selectVal;
+    return selectVal;
+  }
+  return isValidLibrarySort(librarySort) ? librarySort : 'default';
+}
+
+function sortLibraryVideos(items, sortKey = getCurrentLibrarySort()) {
+  const pipeline = LIBRARY_SORT_PIPELINES[sortKey] || LIBRARY_SORT_PIPELINES.default;
+  return [...(items || [])].sort((a, b) => compareWithPipeline(a, b, pipeline));
+}
+
 function renderVideos() {
   const criteria = getCurrentFilterCriteria();
 
+  const librarySortContainer = document.getElementById('librarySortContainer');
   const presetFilterContainer = document.getElementById('presetFilterContainer');
   const customTagFilterContainer = document.getElementById('customTagFilterContainer');
   const excludeTagFilterContainer = document.getElementById('excludeTagFilterContainer');
 
   const videoListEl = document.getElementById('videoList');
+  if (librarySortContainer) librarySortContainer.style.display = activeTab === 'library' ? 'flex' : 'none';
   const showTagFilters = (activeTab === 'library' && (customTags.length > 0 || presetFilters.length > 0));
   if (presetFilterContainer) presetFilterContainer.style.display = showTagFilters ? 'flex' : 'none';
   if (customTagFilterContainer) customTagFilterContainer.style.display = showTagFilters ? 'flex' : 'none';
@@ -2437,11 +2615,7 @@ function renderVideos() {
     }
   } else {
     const filteredLibrary = library.filter(v => matchesLibraryFilters(v, criteria));
-    currentRenderItems = [...filteredLibrary].sort((a, b) => {
-      if (a.favorite !== b.favorite) return a.favorite ? -1 : 1;
-      if (a.priority !== b.priority) return a.priority - b.priority;
-      return new Date(b.date).getTime() - new Date(a.date).getTime();
-    });
+    currentRenderItems = sortLibraryVideos(filteredLibrary, getCurrentLibrarySort());
 
     if (currentRenderItems.length === 0) {
       videoListEl.innerHTML = '<div class="loading-placeholder">Tu biblioteca está vacía o no hay videos que coincidan con los filtros.</div>';
@@ -3200,7 +3374,8 @@ async function checkVideoPlayabilityStatus(videoId) {
   if (!videoId) return 'UNKNOWN';
   try {
     const watchUrl = `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}`;
-    const res = await fetchProxy(watchUrl, { timeout: 9000 });
+    // Full watch pages (~1 MB) can take >9s through public CORS proxies
+    const res = await fetchProxy(watchUrl, { timeout: 20000 });
     if (!res || !res.ok) return 'UNKNOWN';
 
     const html = await res.text();
